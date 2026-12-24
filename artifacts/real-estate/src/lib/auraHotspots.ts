@@ -41,7 +41,10 @@ export class AuraHotspotPickingPlugin extends AbstractPlugin {
   private lastMove: PointerEvent | undefined;
   private blockClick = false;
   private readonly pointers = new Set<number>();
-  private press: { id: number; x: number; y: number; cancelled: boolean } | null = null;
+  private press: {
+    id: number; x: number; y: number; cancelled: boolean;
+    started: number; visual: HTMLElement | null;
+  } | null = null;
 
   constructor(viewer: Viewer) {
     super(viewer);
@@ -217,10 +220,12 @@ export class AuraHotspotPickingPlugin extends AbstractPlugin {
       this.setFeedback(null);
       return;
     }
+    // Pick once, where the user pressed. Inertia can move the ring before release.
+    const hit = this.findNearest(event.clientX, event.clientY, event.target, event.pointerType === "touch");
     this.press = { id: event.pointerId, x: event.clientX, y: event.clientY,
-      cancelled: isViewerControl(event.target) };
-    this.setFeedback(this.findNearest(event.clientX, event.clientY, event.target,
-      event.pointerType === "touch"), "press");
+      cancelled: this.blockClick, started: event.timeStamp,
+      visual: hit?.closest(".psv-virtual-tour-link") ? hit : null };
+    this.setFeedback(hit, "press");
   };
 
   private readonly updateHover = () => {
@@ -239,7 +244,7 @@ export class AuraHotspotPickingPlugin extends AbstractPlugin {
         this.setFeedback(null);
         return;
       }
-      this.setFeedback(this.findNearest(event.clientX, event.clientY, event.target,
+      this.setFeedback(this.press.visual ?? this.findNearest(event.clientX, event.clientY, event.target,
         event.pointerType === "touch"), "press");
     } else if (event.pointerType !== "touch" && event.buttons === 0 && this.pointers.size === 0) {
       const inside = event.target instanceof Node && this.viewer.container.contains(event.target);
@@ -252,13 +257,35 @@ export class AuraHotspotPickingPlugin extends AbstractPlugin {
   private readonly onPointerUp = (event: PointerEvent) => {
     this.pointers.delete(event.pointerId);
     if (!this.press || this.press.id !== event.pointerId) return;
+    const { visual, started } = this.press;
+    const touch = event.pointerType === "touch";
     const cancelled = this.press.cancelled || this.moved(event.clientX, event.clientY);
     this.press = null;
     this.blockClick ||= cancelled;
-    if (cancelled) this.setFeedback(null);
-    else this.flashFeedback(this.findNearest(event.clientX, event.clientY, event.target,
-      event.pointerType === "touch"), event.pointerType === "touch");
-    // Navigation is still handled only by the viewer's own completed click event.
+    if (this.blockClick) { this.setFeedback(null); return; }
+    if (!visual) {
+      // Editor markers and clicks outside a tour link still belong to PSV.
+      this.flashFeedback(this.findNearest(event.clientX, event.clientY, event.target, touch), touch);
+      return;
+    }
+
+    // Commit a completed tap exactly once. PSV can otherwise discard a second
+    // quick click as a double-click, or pick a different ring at release.
+    this.blockClick = true;
+    const root = this.viewer.container;
+    const tour = this.viewer.getPlugin("virtual-tour") as VirtualTourPlugin | undefined;
+    const node = tour?.getCurrentNode();
+    const element = visual.closest(".psv-virtual-tour-link") as (HTMLElement & { tourLink?: VirtualTourLink }) | null;
+    const link = element?.tourLink;
+    if (!tour || !node || !link || !node.links?.includes(link) || link.nodeId === node.id ||
+        !this.viewer.state.ready || !root.contains(visual) || root.closest('[aria-busy="true"]') ||
+        event.button !== 0 || isViewerControl(event.target) ||
+        (touch && event.timeStamp - started >= CONSTANTS.LONGTOUCH_DELAY)) {
+      this.setFeedback(null);
+      return;
+    }
+    this.flashFeedback(visual, touch);
+    void tour.setCurrentNode(link.nodeId, undefined, link);
   };
 
   private readonly onPointerCancel = (event: PointerEvent) => {
@@ -275,8 +302,11 @@ export class AuraHotspotPickingPlugin extends AbstractPlugin {
     this.setFeedback(null);
   };
 
-  private readonly onViewChange = () => {
+  private readonly onViewChange = (event: Event) => {
     this.stopHover();
+    // A camera update is not a drag. Only pointer movement cancels a tap
+    // during rotation. Zoom, resize and multi-touch still cancel it.
+    if (event.type === "position-updated" && this.press?.visual && !this.press.cancelled) return;
     if (this.press) this.press.cancelled = true;
     this.setFeedback(null);
   };
@@ -304,7 +334,9 @@ export class AuraHotspotPickingPlugin extends AbstractPlugin {
       return;
     }
     const touch = data.originalEvent?.type.startsWith("touch") ?? false;
-    const best = this.findNearest(data.clientX, data.clientY, target, touch);
+    // Some touch browsers report the viewer click before pointerup.
+    const best = this.press?.visual ?? this.findNearest(data.clientX, data.clientY, target, touch);
+    if (this.press?.visual) this.blockClick = true;
     this.flashFeedback(best, touch);
     if (best) {
       // Preserve the plugin's own link/marker callback, calibration and transition.
