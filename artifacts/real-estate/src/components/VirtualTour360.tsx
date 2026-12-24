@@ -1,4 +1,5 @@
-import { AuraTilesAdapter as EquirectangularAdapter, preloadAuraPanorama, hasAuraPanoramaCache, getAuraSphereRadius } from "@/lib/auraTileAssets";
+import { AuraTilesAdapter as EquirectangularAdapter, preloadAuraPanorama, hasAuraPanoramaCache } from "@/lib/auraTileAssets";
+import { installAuraWalkTransition } from "@/lib/auraWalkTransition";
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   Cache,
@@ -1376,30 +1377,7 @@ const warmSceneNeighborhood = useCallback(
 
 let disposed = false;
 let navigationBusy = false;
-// The native fade owns the animation clock. Translate its two existing
-// panorama spheres on that same clock; never animate a screenshot or zoom.
-// Renderer groups are version-sensitive, so unsupported layouts use plain fade.
-type WalkState = {
-  direction: { x: number; y: number; z: number };
-  outgoingMesh: any;
-  outgoingContainer: any;
-  outgoingOrigin: { x: number; y: number; z: number };
-  incomingContainer?: any;
-  incomingOrigin?: { x: number; y: number; z: number };
-};
-let walkState: WalkState | null = null;
 const host = containerRef.current;
-
-const clearWalkTransition = () => {
-  if (walkState) {
-    const { outgoingContainer, outgoingOrigin, incomingContainer, incomingOrigin } = walkState;
-    outgoingContainer.position.set(outgoingOrigin.x, outgoingOrigin.y, outgoingOrigin.z);
-    if (incomingContainer && incomingOrigin) {
-      incomingContainer.position.set(incomingOrigin.x, incomingOrigin.y, incomingOrigin.z);
-    }
-  }
-  walkState = null;
-};
 
 let didFinishInitialLoad = false;
 let loaderExitTimer: number | null = null;
@@ -1691,73 +1669,7 @@ const resumePreparation = () => {
 };
 document.addEventListener("visibilitychange", resumePreparation);
 
-// Preserve user rotation across the panorama coordinate change at arrival.
-const transitionRenderer = viewer.renderer as any;
-const originalRendererTransition = transitionRenderer.transition;
-let stopTrackingTransition: (() => void) | null = null;
-transitionRenderer.transition = function (textureData: any, options: any, transition: any) {
-  stopTrackingTransition?.();
-  if (!options.position || transition.rotation) {
-    return originalRendererTransition.call(this, textureData, options, transition);
-  }
-  const departure = viewer.getPosition();
-  const arrival = { ...options.position };
-  const liveOptions = { ...options, position: { ...arrival } };
-  const trackRotation = () => {
-    const position = viewer.getPosition();
-    liveOptions.position = {
-      yaw: normalizeYaw(arrival.yaw + normalizeYaw(position.yaw - departure.yaw)),
-      pitch: clampPitch(arrival.pitch + position.pitch - departure.pitch),
-    };
-  };
-  viewer.addEventListener("position-updated", trackRotation);
-  const stop = () => viewer.removeEventListener("position-updated", trackRotation);
-  stopTrackingTransition = stop;
-  try {
-    const animation = originalRendererTransition.call(this, textureData, liveOptions, transition);
-    animation.then(() => { stop(); if (stopTrackingTransition === stop) stopTrackingTransition = null; });
-    return animation;
-  } catch (error) { stop(); throw error; }
-};
-
-const originalSetTextureOpacity = adapter.setTextureOpacity;
-adapter.setTextureOpacity = function (mesh: any, opacity: number) {
-  const state = walkState;
-  const parent = mesh?.parent;
-  if (!state || mesh === state.outgoingMesh || !parent?.position?.set ||
-      parent === state.outgoingContainer ||
-      (state.incomingContainer && state.incomingContainer !== parent)) {
-    return originalSetTextureOpacity.call(adapter, mesh, opacity);
-  }
-  if (!state.incomingContainer) {
-    state.incomingContainer = parent;
-    state.incomingOrigin = { x: parent.position.x, y: parent.position.y, z: parent.position.z };
-  }
-  const progress = Math.max(0, Math.min(1, opacity));
-  const d = state.direction;
-  const out = state.outgoingOrigin;
-  const into = state.incomingOrigin!;
-
-  // Moving the sphere opposite the travel vector is equivalent to moving
-  // the camera forward inside it. The incoming sphere settles at its center.
-  // Both images move in the same direction; neither zooms back at arrival.
-  const outgoingProgress = progress >= 1 ? 0 : progress;
-  state.outgoingContainer.position.set(
-    out.x - d.x * outgoingProgress,
-    out.y - d.y * outgoingProgress,
-    out.z - d.z * outgoingProgress,
-  );
-  parent.position.set(
-    into.x + d.x * (1 - progress),
-    into.y + d.y * (1 - progress),
-    into.z + d.z * (1 - progress),
-  );
-
-  // Keep the start/end visually clean; mix the views mainly mid-step.
-  const blend = Math.max(0, Math.min(1, (progress - 0.12) / 0.76));
-  const opacityIn = blend * blend * (3 - 2 * blend);
-  return originalSetTextureOpacity.call(adapter, mesh, opacityIn);
-};
+const walk = installAuraWalkTransition(viewer);
 
 const vtPlugin = viewer.getPlugin(
   VirtualTourPlugin as any,
@@ -1800,38 +1712,15 @@ vtPlugin.setCurrentNode = async (
     if (disposed) return false;
     departure = viewer.getPosition();
     entryZoom = viewer.getZoomLevel();
-    const entry = options?.rotateTo ?? getNavigationEntryOrientation(targetScene.id, fromLink ?? null);
+    // Without calibration, avoid the plugin's default of looking down at the floor marker.
+    const entry = options?.rotateTo ?? getNavigationEntryOrientation(targetScene.id, fromLink ?? null)
+      ?? (fromLink ? departure : null);
     const reducedMotion = prefersReducedTourMotion();
     const sourceYaw = toFiniteNumber(fromLink?.data?.rawYaw ?? fromLink?.position?.yaw);
     const sourcePitch = toFiniteNumber(fromLink?.data?.rawPitch ?? fromLink?.position?.pitch);
-    const renderer = viewer.renderer as any;
-    const outgoingContainer = renderer?.meshContainer;
-    const outgoingMesh = renderer?.mesh;
-    // Floor links define horizontal travel. Never move downward toward the
-    // floor marker, and do not infer a travel path for gallery/map jumps.
-    if (!reducedMotion && sourceYaw !== null && sourcePitch !== null &&
-        outgoingContainer?.position?.set && outgoingMesh && !adapter.config?.shader) {
-      const radius = getAuraSphereRadius(outgoingMesh);
-      const angleFromView = Math.abs(normalizeYaw(sourceYaw - departure.yaw));
-      if (Number.isFinite(radius) && radius > 0 && angleFromView < Math.PI / 2) {
-        // Conservative, bounded displacement on an approximate sphere.
-        // This is not a measured room reconstruction or a real depth map.
-        const depression = Math.max(0, Math.min(Math.PI / 2, -sourcePitch));
-        const distanceFactor = 0.14 + 0.06 * (1 - Math.sin(depression));
-        const vector = viewer.dataHelper.sphericalCoordsToVector3({ yaw: sourceYaw, pitch: 0 });
-        const length = Math.hypot(vector.x, vector.y, vector.z) || 1;
-        const distance = radius * distanceFactor;
-        walkState = {
-          direction: { x: vector.x / length * distance, y: 0, z: vector.z / length * distance },
-          outgoingMesh,
-          outgoingContainer,
-          outgoingOrigin: {
-            x: outgoingContainer.position.x,
-            y: outgoingContainer.position.y,
-            z: outgoingContainer.position.z,
-          },
-        };
-      }
+    // Only a real link provides a travel direction. Gallery/map jumps keep their native fade.
+    if (!reducedMotion && sourceScene && sourceYaw !== null && sourcePitch !== null) {
+      walk.prepare(sourceYaw, sourcePitch, departure, Number(sourceScene.id), targetScene.hotspots);
     }
     // Keep dragging available; navigationBusy still prevents duplicate jumps.
     host.setAttribute("aria-busy", "true");
@@ -1850,7 +1739,7 @@ vtPlugin.setCurrentNode = async (
   } catch (error) {
     if (disposed) return false;
     console.error("Tour navigation failed:", error);
-    clearWalkTransition();
+    walk.clear();
     // The plugin clears arrows before loading. Re-render the previous node on
     // failure so a bad destination never leaves the tour without navigation.
     if (hasStarted && sourceScene) {
@@ -1867,7 +1756,7 @@ vtPlugin.setCurrentNode = async (
     }
     return false;
   } finally {
-    clearWalkTransition();
+    walk.clear();
     host.inert = wasInert;
     host.removeAttribute("aria-busy");
     navigationBusy = false;
@@ -1985,13 +1874,10 @@ return () => {
   adapter.loadTexture = originalLoadTexture;
   document.removeEventListener("visibilitychange", resumePreparation);
   viewer.removeEventListener("size-updated", updateTouchMoveSpeed);
-  clearWalkTransition();
+  walk.dispose();
   host.inert = false;
   host.removeAttribute("aria-busy");
   isNavigatingRef.current = false;
-  stopTrackingTransition?.();
-  transitionRenderer.transition = originalRendererTransition;
-  adapter.setTextureOpacity = originalSetTextureOpacity;
   clearFirstLoadHintTimer();
   clearLoaderExitTimer();
 
