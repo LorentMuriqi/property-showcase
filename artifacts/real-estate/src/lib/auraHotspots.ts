@@ -1,5 +1,8 @@
 import { AbstractPlugin, CONSTANTS, SYSTEM, type Viewer, type events } from "@photo-sphere-viewer/core";
 
+import type { VirtualTourLink, VirtualTourPlugin } from "@photo-sphere-viewer/virtual-tour-plugin";
+
+type FloorPoint = { yaw: number; pitch: number };
 const REFERENCE_PITCH = 35 * Math.PI / 180;
 const hotspotAngle = (pitch: number) =>
   Math.min(Math.PI / 2, Math.abs(pitch));
@@ -33,6 +36,10 @@ export class AuraHotspotPickingPlugin extends AbstractPlugin {
   private readonly feedbackStyle: HTMLStyleElement;
   private highlighted: HTMLElement | null = null;
   private feedbackTimer: ReturnType<typeof setTimeout> | null = null;
+  private cursor: HTMLDivElement | undefined;
+  private hoverFrame: number | undefined;
+  private lastMove: PointerEvent | undefined;
+  private blockClick = false;
   private readonly pointers = new Set<number>();
   private press: { id: number; x: number; y: number; cancelled: boolean } | null = null;
 
@@ -45,6 +52,12 @@ export class AuraHotspotPickingPlugin extends AbstractPlugin {
     // Scope feedback to this viewer. No changes to either component's CSS are needed.
     this.feedbackStyle = document.createElement("style");
     this.feedbackStyle.textContent = `
+      .aura360-hotspot-feedback .aura360-floor-cursor {
+        position: absolute; top: 0; left: 0; pointer-events: none;
+        width: 32px; height: 32px; box-sizing: border-box; z-index: 4;
+        border: 2px solid rgba(255,255,255,.9); border-radius: 50%;
+        background: rgba(255,255,255,.16); box-shadow: 0 1px 5px rgba(0,0,0,.35);
+      }
       .aura360-hotspot-feedback .aura360-navigation-hotspot
       .aura360-navigation-hotspot__visual:is(:hover, :active) .aura360-hotspot-ring {
         fill: rgba(255, 255, 255, 0.30);
@@ -76,8 +89,45 @@ export class AuraHotspotPickingPlugin extends AbstractPlugin {
     viewer.addEventListener("size-updated", this.onViewChange);
   }
 
-  /** Shared by the visual feedback and the existing click correction. */
-  private findNearest(x: number, y: number, target: EventTarget | null, touch: boolean): HTMLElement | null {
+  private hideCursor() {
+    if (this.cursor && !this.cursor.hidden) this.cursor.hidden = true;
+  }
+
+  private stopHover() {
+    if (this.hoverFrame !== undefined) cancelAnimationFrame(this.hoverFrame);
+    this.hoverFrame = undefined;
+    this.lastMove = undefined;
+    this.hideCursor();
+  }
+
+  /** Invert the perspective projection. Avoid raycasting thousands of tile faces on hover. */
+  private floorPoint(x: number, y: number, viewport: DOMRect): FloorPoint | null {
+    const view = this.viewer.getPosition();
+    const unit = Math.tan(this.viewer.state.vFov * Math.PI / 360) / viewport.height;
+    const side = (2 * (x - viewport.left) - viewport.width) * unit;
+    const up = (viewport.height - 2 * (y - viewport.top)) * unit;
+    const ahead = Math.cos(view.pitch) - up * Math.sin(view.pitch);
+    const height = Math.sin(view.pitch) + up * Math.cos(view.pitch);
+    if (ahead <= 0 || height >= 0) return null;
+    const pitch = Math.atan2(height, Math.hypot(side, ahead));
+    return pitch < -0.16 && pitch > -1.43 ? { yaw: view.yaw + Math.atan2(side, ahead), pitch } : null;
+  }
+
+  private showCursor(x: number, y: number, pitch: number) {
+    if (!this.cursor) {
+      this.cursor = document.createElement("div");
+      this.cursor.className = "aura360-floor-cursor";
+      this.cursor.setAttribute("aria-hidden", "true");
+      this.viewer.container.append(this.cursor);
+    }
+    this.cursor.hidden = false;
+    const size = 0.65 + 0.55 * Math.sin(-pitch);
+    this.cursor.style.transform = `translate3d(${x - 16}px,${y - 16}px,0) scale(${size},${size * Math.max(.33, Math.sin(-pitch))})`;
+  }
+
+  /** Exact rings always win. The wider floor zone only exists for real navigation links. */
+  private findNearest(x: number, y: number, target: EventTarget | null, touch: boolean, hover = false): HTMLElement | null {
+    if (!hover) this.hideCursor();
     if (!this.viewer.state.ready || !Number.isFinite(x) || !Number.isFinite(y)) return null;
     if (isViewerControl(target)) return null;
     const root = this.viewer.container;
@@ -86,6 +136,13 @@ export class AuraHotspotPickingPlugin extends AbstractPlugin {
     const padding = touch ? 32 : 24;
     let best: HTMLElement | null = null;
     let bestDistance = Infinity;
+    let floor: HTMLElement | null = null;
+    let floorScore = Infinity;
+    let point: FloorPoint | null | undefined;
+    const limit = Math.min(175, Math.max(90, viewport.height * .29));
+    const tour = this.viewer.getPlugin("virtual-tour") as VirtualTourPlugin | undefined;
+    const current = tour?.getCurrentNode();
+    const allowFloor = current && !this.viewer.state.loadingPromise && !root.closest('[aria-busy="true"]');
 
     for (const visual of root.querySelectorAll<HTMLElement>(".aura360-navigation-hotspot__visual")) {
       if (!visual.getClientRects().length || getComputedStyle(visual).visibility !== "visible") continue;
@@ -98,15 +155,31 @@ export class AuraHotspotPickingPlugin extends AbstractPlugin {
       // Add a small, bounded tolerance instead of using its 180x108 wrapper.
       const rx = Math.max(16, rect.width * 37 / 92) + padding;
       const ry = Math.max(14, rect.height * 15 / 54) + padding;
-      if ((dx / rx) ** 2 + (dy / ry) ** 2 > 1) continue;
       const distance = dx * dx + dy * dy;
-      if (distance < bestDistance) {
-        best = visual;
-        bestDistance = distance;
+      if ((dx / rx) ** 2 + (dy / ry) ** 2 <= 1) {
+        if (distance < bestDistance) { best = visual; bestDistance = distance; }
+        continue;
       }
+      if (best || !allowFloor || distance > limit * limit) continue;
+      const element = visual.closest(".psv-virtual-tour-link") as (HTMLElement & { tourLink?: VirtualTourLink }) | null;
+      const link = element?.tourLink;
+      if (!link || !link.nodeId || current.id === link.nodeId || String(link.data?.fromSceneId) !== current.id) continue;
+      const pitch = link.data?.rawPitch, yaw = link.data?.rawYaw;
+      if (!Number.isFinite(pitch) || !Number.isFinite(yaw) || pitch > -.14 || pitch < -1.43) continue;
+      if (point === undefined) point = this.floorPoint(x, y, viewport);
+      if (!point) continue;
+      // Use a cone and the ratio of estimated floor distances. The camera height
+      // cancels out. Wrap yaw at ±π and reject stairs and links across the room.
+      const cos = Math.cos(point.yaw - yaw);
+      if (cos < .93 || Math.abs(point.pitch - pitch) > .32) continue;
+      const ratio = Math.tan(pitch) / Math.tan(point.pitch);
+      if (ratio < .48 || ratio > 2.08) continue;
+      const score = (1 - cos) * 2 + (point.pitch - pitch) ** 2 + distance / (limit * limit) * .04;
+      if (score < floorScore) { floor = visual; floorScore = score; }
     }
-
-    return best;
+    if (hover && !best && floor && point) this.showCursor(x - viewport.left, y - viewport.top, point.pitch);
+    else this.hideCursor();
+    return best ?? floor;
   }
 
   private setFeedback(visual: HTMLElement | null, phase: "hover" | "press" = "hover"): void {
@@ -114,6 +187,7 @@ export class AuraHotspotPickingPlugin extends AbstractPlugin {
       clearTimeout(this.feedbackTimer);
       this.feedbackTimer = null;
     }
+    if (this.highlighted === visual && visual?.dataset.auraFeedback === phase) return;
     if (this.highlighted !== visual) this.highlighted?.removeAttribute("data-aura-feedback");
     this.highlighted = visual;
     if (visual) visual.dataset.auraFeedback = phase;
@@ -135,7 +209,9 @@ export class AuraHotspotPickingPlugin extends AbstractPlugin {
   }
 
   private readonly onPointerDown = (event: PointerEvent) => {
+    this.stopHover();
     this.pointers.add(event.pointerId);
+    this.blockClick = this.pointers.size !== 1 || event.button !== 0 || isViewerControl(event.target);
     if (this.pointers.size !== 1 || event.button !== 0) {
       if (this.press) this.press.cancelled = true;
       this.setFeedback(null);
@@ -145,6 +221,14 @@ export class AuraHotspotPickingPlugin extends AbstractPlugin {
       cancelled: isViewerControl(event.target) };
     this.setFeedback(this.findNearest(event.clientX, event.clientY, event.target,
       event.pointerType === "touch"), "press");
+  };
+
+  private readonly updateHover = () => {
+    this.hoverFrame = undefined;
+    const event = this.lastMove;
+    this.lastMove = undefined;
+    if (!event || this.press || this.pointers.size) return;
+    this.setFeedback(this.findNearest(event.clientX, event.clientY, event.target, false, true));
   };
 
   private readonly onPointerMove = (event: PointerEvent) => {
@@ -159,7 +243,9 @@ export class AuraHotspotPickingPlugin extends AbstractPlugin {
         event.pointerType === "touch"), "press");
     } else if (event.pointerType !== "touch" && event.buttons === 0 && this.pointers.size === 0) {
       const inside = event.target instanceof Node && this.viewer.container.contains(event.target);
-      this.setFeedback(inside ? this.findNearest(event.clientX, event.clientY, event.target, false) : null);
+      if (!inside || isViewerControl(event.target)) { this.stopHover(); this.setFeedback(null); return; }
+      this.lastMove = event;
+      if (this.hoverFrame === undefined) this.hoverFrame = requestAnimationFrame(this.updateHover);
     }
   };
 
@@ -168,6 +254,7 @@ export class AuraHotspotPickingPlugin extends AbstractPlugin {
     if (!this.press || this.press.id !== event.pointerId) return;
     const cancelled = this.press.cancelled || this.moved(event.clientX, event.clientY);
     this.press = null;
+    this.blockClick ||= cancelled;
     if (cancelled) this.setFeedback(null);
     else this.flashFeedback(this.findNearest(event.clientX, event.clientY, event.target,
       event.pointerType === "touch"), event.pointerType === "touch");
@@ -175,24 +262,30 @@ export class AuraHotspotPickingPlugin extends AbstractPlugin {
   };
 
   private readonly onPointerCancel = (event: PointerEvent) => {
+    if (this.pointers.has(event.pointerId)) this.blockClick = true;
+    this.stopHover();
     this.pointers.delete(event.pointerId);
     if (this.press?.id === event.pointerId) this.press = null;
     this.setFeedback(null);
   };
 
   private readonly onPointerLeave = () => {
+    this.stopHover();
     if (this.press) this.press.cancelled = true;
     this.setFeedback(null);
   };
 
   private readonly onViewChange = () => {
+    this.stopHover();
     if (this.press) this.press.cancelled = true;
     this.setFeedback(null);
   };
 
   private readonly resetInteraction = () => {
+    this.stopHover();
     this.press = null;
     this.pointers.clear();
+    this.blockClick = false;
     this.setFeedback(null);
   };
 
@@ -206,6 +299,10 @@ export class AuraHotspotPickingPlugin extends AbstractPlugin {
         !Number.isFinite(data.clientX) || !Number.isFinite(data.clientY)) return;
     const target = data.target instanceof Element ? data.target : null;
     if (isViewerControl(target)) return;
+    if (this.blockClick || this.press?.cancelled || this.pointers.size > 1) {
+      if (target?.closest(".aura360-navigation-hotspot")) data.target = this.viewer.container;
+      return;
+    }
     const touch = data.originalEvent?.type.startsWith("touch") ?? false;
     const best = this.findNearest(data.clientX, data.clientY, target, touch);
     this.flashFeedback(best, touch);
@@ -234,6 +331,7 @@ export class AuraHotspotPickingPlugin extends AbstractPlugin {
     window.removeEventListener("blur", this.resetInteraction);
     document.removeEventListener("visibilitychange", this.onVisibilityChange);
     this.viewer.container.classList.remove("aura360-hotspot-feedback");
+    this.cursor?.remove();
     this.feedbackStyle.remove();
     super.destroy();
   }

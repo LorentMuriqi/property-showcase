@@ -1,3 +1,5 @@
+import { getAuraDeviceProfile, hasAuraFramePressure, observeAuraFrames } from "./auraPerformance";
+import { disposeTileIndex, seedEntryLayer, uploadEntryTile, type PreparedTile, type EntryTile } from "./auraEntryDetail";
 import { Cache, type AdapterConstructor, type PanoData, type PanoDataProvider, type Viewer } from "@photo-sphere-viewer/core";
 import {
   EquirectangularTilesAdapter,
@@ -71,7 +73,7 @@ const relativeAsset = (path: string, manifest: string): string => {
   return asset.href;
 };
 
-const parseManifest = (value: unknown, manifestUrl: string, originalUrl: string | null): ResolvedSource => {
+export const parseAuraManifest = (value: unknown, manifestUrl: string, originalUrl: string | null): ResolvedSource => {
   if (!isRecord(value) || value.schemaVersion !== 1 || value.type !== "aura360-equirectangular-tiled" ||
       value.preview !== "preview.webp" || value.tileUrlPattern !== "level{level}/{col}_{row}.webp" ||
       !Array.isArray(value.levels) || value.levels.length === 0 || value.levels.length > 8) {
@@ -194,7 +196,7 @@ export const resolveAuraPanorama = (source: string): Promise<ResolvedSource> => 
         });
         if (!response.ok) throw Object.assign(new Error(`Tile manifest HTTP ${response.status}`), { status: response.status });
         const value: unknown = await response.json();
-        return remember(key, parseManifest(value, manifestUrl, explicit ? null : key));
+        return remember(key, parseAuraManifest(value, manifestUrl, explicit ? null : key));
       } catch (error) {
         window.clearTimeout(timeout);
         if (!attempt && isTransient(error)) { await retryDelay(); continue; }
@@ -247,13 +249,11 @@ export const hasAuraPanoramaCache = (_viewer: Viewer, source: string): boolean =
 export const getAuraSphereRadius = (mesh: any): number | undefined =>
   mesh?.geometry?.parameters?.radius ?? mesh?.children?.[0]?.geometry?.parameters?.radius;
 
-type EntryTile = { url: string; key: string };
 type SpeculativeFile = EntryTile & { blob: Blob; source: string };
 type TourPosition = { yaw: number; pitch: number };
 type EntryCamera = Parameters<Viewer["state"]["direction"]["unproject"]>[0] & {
   fov: number; aspect: number; updateProjectionMatrix(): void;
 };
-type ConnectionHint = { saveData?: boolean; effectiveType?: string; downlink?: number; rtt?: number };
 const finite = (value: unknown): number | null =>
   value == null || value === "" || !Number.isFinite(Number(value)) ? null : Number(value);
 const shortArc = (angle: number) => Math.atan2(Math.sin(angle), Math.cos(angle));
@@ -263,12 +263,13 @@ const linkAngles = (link: VirtualTourLink) => {
 };
 
 /**
- * Network-only preparation. No second viewer, image decode or GPU texture is
- * created. A scene gets a fixed request/byte allowance, even if it has 100 links
- * or the visitor repeatedly turns around. Visible loads always stop speculation.
+ * The existing request and byte limits also apply to centre detail. Only the
+ * first resident tiles are decoded at idle. Visible loads always take priority.
  */
 class AuraEntryTilePreloader {
   private readonly files = new Map<string, SpeculativeFile>();
+  private readonly prepared = new Map<string, PreparedTile>();
+  private readonly stopSampling: () => void;
   private activeLoads = 0;
   private baseLoads = 0;
   private gesture = false;
@@ -278,6 +279,7 @@ class AuraEntryTilePreloader {
   private idle: number | null = null;
   private request: AbortController | null = null;
   private scene = "";
+  private previewPixels = 0;
   private spentBytes = 0;
   private attempts = 0;
   private budgetExhausted = false;
@@ -285,6 +287,7 @@ class AuraEntryTilePreloader {
   private readonly attempted = new Set<string>();
 
   constructor(private readonly viewer: Viewer) {
+    this.stopSampling = observeAuraFrames(viewer);
     viewer.addEventListener("panorama-load", this.pause);
     viewer.addEventListener("panorama-loaded", this.pause);
     viewer.addEventListener("transition-done", this.pause);
@@ -299,16 +302,76 @@ class AuraEntryTilePreloader {
   }
 
   private limits() {
-    const nav = navigator as Navigator & { deviceMemory?: number; connection?: ConnectionHint };
-    const connection = nav.connection;
-    const mobile = window.matchMedia("(pointer: coarse)").matches || this.viewer.state.size.width < 768;
+    const profile = getAuraDeviceProfile();
+    const mobile = profile.isMobile || this.viewer.state.size.width < 768;
     const disabled = !ENTRY_TILE_PREFETCH_ENABLED || !Cache.enabled || !!this.viewer.config.requestHeaders ||
-      (nav.deviceMemory ?? 4) <= 2 || (nav.hardwareConcurrency || 4) <= 2 ||
-      connection?.saveData || /(^|-)2g|3g/.test(connection?.effectiveType ?? "") ||
-      (connection?.downlink != null && connection.downlink > 0 && connection.downlink < 1.5) ||
-      (connection?.rtt ?? 0) >= 300 || performance.now() < this.slowUntil;
+      profile.isLowMemory || profile.isSlowConnection || hasAuraFramePressure(this.viewer) ||
+      performance.now() < this.slowUntil;
     return { destinations: disabled ? 0 : mobile ? 1 : 2,
+      detail: mobile ? 1 : 2,
+      pixels: Math.max(0, Math.min((mobile ? 1 : 2) * 1024 * 1024,
+        (mobile ? 16 : 32) * 1024 * 1024 - this.previewPixels)),
       requests: mobile ? 4 : 8, bytes: (mobile ? 1 : 2) * 1024 * 1024 };
+  }
+
+  // Centre tiles share the existing 16/32 MP preview ceiling. Preview uploads
+  // have priority even if the user suddenly selects a large standalone JPG.
+  setPreviewPixels(pixels: number) {
+    this.previewPixels = pixels;
+    if (!this.prepared.size) return;
+    const room = this.limits().pixels;
+    let used = 0;
+    for (const [url, tile] of this.prepared) {
+      if (used + tile.size * tile.size <= room) used += tile.size * tile.size;
+      else this.release(url);
+    }
+  }
+
+  private release(url: string) {
+    this.prepared.get(url)?.texture.dispose();
+    this.prepared.delete(url);
+  }
+
+  private async prepare(tile: EntryTile, epoch: number, maxPixels: number) {
+    const cached = Cache.get(tile.url, tile.key);
+    if (!cached || this.prepared.has(tile.url) || epoch !== this.epoch ||
+        window.matchMedia("(prefers-reduced-motion: reduce)").matches) return;
+    let pixels = tile.size * tile.size;
+    for (const other of this.prepared.values()) pixels += other.size * other.size;
+    if (pixels > maxPixels) return;
+    try {
+      const image = cached instanceof Blob ? await this.viewer.textureLoader.blobToImage(cached) : cached;
+      if (this.closed || this.epoch !== epoch || document.hidden ||
+          Cache.get(tile.url, tile.key) !== cached || !(image instanceof HTMLImageElement)) return;
+      const limits = this.limits();
+      if (!limits.destinations || pixels > limits.pixels) return;
+      const ready = uploadEntryTile(this.viewer, tile, image);
+      if (ready) this.prepared.set(tile.url, ready);
+    } catch { /* Normal tile loading can retry after arrival. */ }
+  }
+
+  attach(adapter: EquirectangularTilesAdapter, group: Group, panorama: TilesPanorama, position: TourPosition) {
+    if (!this.prepared.size || !("levels" in panorama)) return;
+    const limits = this.limits();
+    if (!limits.destinations) return;
+    const candidates = this.tiles(panorama, position);
+    const tiles: PreparedTile[] = [];
+    for (const candidate of candidates) {
+      const ready = this.prepared.get(candidate.url);
+      if (ready && ready.key === candidate.key && ready.level === candidate.level &&
+          ready.cols === candidate.cols && ready.size === candidate.size &&
+          (tiles.length + 1) * ready.size * ready.size <= limits.pixels) tiles.push(ready);
+      if (tiles.length >= limits.detail) break;
+    }
+    const layer = seedEntryLayer(adapter, group, tiles);
+    if (layer) {
+      for (const tile of tiles) {
+        this.prepared.delete(tile.url);
+        this.files.delete(tile.url);
+        Cache.add(tile.url, tile.key, tile.image);
+      }
+    }
+    return layer;
   }
 
   private cancel() {
@@ -332,7 +395,11 @@ class AuraEntryTilePreloader {
     this.pause();
   };
   private readonly onBlur = () => { this.gesture = false; this.pause(); };
-  private readonly onVisibility = () => this.pause();
+  private readonly onVisibility = () => {
+    this.gesture = false;
+    if (document.hidden) for (const url of this.prepared.keys()) this.release(url);
+    this.pause();
+  };
 
   private schedule() {
     if (this.closed || this.timer !== null || this.idle !== null || this.gesture ||
@@ -365,6 +432,7 @@ class AuraEntryTilePreloader {
 
   /** Hand an already downloaded blob to the official adapter's normal decoder. */
   claim(url: string, key: string): Blob | null {
+    this.release(url);
     const file = this.files.get(url);
     if (!file || file.key !== key) return null;
     this.files.delete(url);
@@ -390,9 +458,8 @@ class AuraEntryTilePreloader {
     return initialYaw !== null && initialPitch !== null ? { yaw: initialYaw, pitch: initialPitch } : null;
   }
 
-  private tiles(resolved: ResolvedSource, position: TourPosition): EntryTile[] {
-    const panorama = resolved.panorama;
-    if (!resolved.tiled || !panorama.baseUrl || !("levels" in panorama)) return [];
+  private tiles(panorama: TilesPanorama, position: TourPosition): EntryTile[] {
+    if (!panorama.baseUrl || !("levels" in panorama)) return [];
     const { hFov, vFov, size } = this.viewer.state;
     // Same level criterion as the installed official tiles adapter.
     let level = panorama.levels.findIndex((item) =>
@@ -417,7 +484,8 @@ class AuraEntryTilePreloader {
       const col = Math.min(grid.cols - 1, Math.floor(u * grid.cols));
       const row = Math.max(0, Math.min(grid.rows - 1, Math.floor((.5 - point.pitch / Math.PI) * grid.rows)));
       const url = panorama.tileUrl(col, row, level);
-      if (url) result.set(url, { url, key: panorama.baseUrl });
+      if (url) result.set(url, { url, key: panorama.baseUrl, level, col, row,
+        cols: grid.cols, rows: grid.rows, size: grid.width / grid.cols });
     }
     return Array.from(result.values());
   }
@@ -456,7 +524,7 @@ class AuraEntryTilePreloader {
       // No speculative manifest, original JPG or preview requests are added here.
       if (!resolved?.tiled || !resolved.panorama.baseUrl || !Cache.get(resolved.panorama.baseUrl, resolved.panorama.baseUrl)) continue;
       const entry = this.entry(node, from, link);
-      if (entry) plans.push({ source: node.panorama, tiles: this.tiles(resolved, entry) });
+      if (entry) plans.push({ source: node.panorama, tiles: this.tiles(resolved.panorama, entry) });
     }
     return plans;
   }
@@ -472,8 +540,9 @@ class AuraEntryTilePreloader {
       this.scene = current;
       this.spentBytes = 0; this.attempts = 0; this.budgetExhausted = false; this.attempted.clear();
     }
-    if (this.budgetExhausted) return;
     const plans = this.plan(limits.destinations);
+    const centres = new Set(plans.flatMap(plan => plan.tiles.slice(0, limits.detail).map(tile => tile.url)));
+    for (const url of this.prepared.keys()) if (!centres.has(url)) this.release(url);
     const wanted = new Set(plans.map((plan) => plan.source));
     for (const file of Array.from(this.files.values())) if (!wanted.has(file.source)) this.remove(file);
     const epoch = this.epoch;
@@ -481,9 +550,15 @@ class AuraEntryTilePreloader {
     for (let index = 0; index < 9; index++) {
       for (const plan of plans) {
         const tile = plan.tiles[index];
-        if (!tile || Cache.get(tile.url, tile.key) || this.attempted.has(tile.url)) continue;
         if (this.closed || epoch !== this.epoch || this.activeLoads || this.baseLoads ||
-            this.attempts >= limits.requests || this.spentBytes >= limits.bytes) return;
+            hasAuraFramePressure(this.viewer)) return;
+        if (!tile) continue;
+        if (Cache.get(tile.url, tile.key)) {
+          if (centres.has(tile.url)) await this.prepare(tile, epoch, limits.pixels);
+          continue;
+        }
+        if (this.budgetExhausted || this.attempted.has(tile.url) || this.attempts >= limits.requests ||
+            this.spentBytes >= limits.bytes) continue;
         this.attempts++; this.attempted.add(tile.url);
         const controller = new AbortController();
         this.request = controller;
@@ -522,6 +597,7 @@ class AuraEntryTilePreloader {
           Cache.add(tile.url, tile.key, blob);
           this.files.set(tile.url, { ...tile, blob, source: plan.source });
           Cache.purge();
+          if (centres.has(tile.url)) await this.prepare(tile, epoch, limits.pixels);
         } catch {
           // A slow or failed speculation is optional. The real load can retry normally.
           if (epoch === this.epoch) { this.slowUntil = performance.now() + 30000; return; }
@@ -536,6 +612,8 @@ class AuraEntryTilePreloader {
   destroy() {
     this.closed = true;
     this.cancel();
+    this.stopSampling();
+    for (const url of this.prepared.keys()) this.release(url);
     this.viewer.removeEventListener("panorama-load", this.pause);
     this.viewer.removeEventListener("panorama-loaded", this.pause);
     this.viewer.removeEventListener("transition-done", this.pause);
@@ -561,11 +639,27 @@ class AuraEntryTilePreloader {
 export class AuraTilesAdapter extends EquirectangularTilesAdapter {
   private readonly meshSources: WeakMap<Group, TilesPanorama>;
   private readonly actualViewer: Viewer;
+  private readonly entryLayers = new Map<Group, NonNullable<ReturnType<typeof seedEntryLayer>>>();
   private readonly transitionBaseOrders = new Map<Group, number>();
   private readonly entryPreloader: AuraEntryTilePreloader;
   private closed = false;
 
+  setPreparedPreviewPixels(pixels: number) {
+    this.entryPreloader.setPreviewPixels(pixels);
+  }
+
+  attachEntryDetail(group: Group, position: TourPosition) {
+    const panorama = this.meshSources.get(group);
+    if (!panorama || !("levels" in panorama) || this.closed) return;
+    const layer = this.entryPreloader.attach(this, group, panorama, position);
+    if (layer) this.entryLayers.set(group, layer);
+    return layer;
+  }
+
   private readonly restoreTransitionBaseOrders = () => {
+    const active = (this.actualViewer.renderer as unknown as { mesh?: Group })?.mesh;
+    for (const [group, layer] of this.entryLayers) layer.restore(group === active);
+    this.entryLayers.clear();
     for (const [group, order] of this.transitionBaseOrders) {
       group.children[0].renderOrder = order;
     }
@@ -696,9 +790,12 @@ export class AuraTilesAdapter extends EquirectangularTilesAdapter {
   }
 
   override disposeMesh(group: Group): void {
+    this.entryLayers.get(group)?.restore(false);
+    this.entryLayers.delete(group);
     const order = this.transitionBaseOrders.get(group);
     if (order !== undefined) group.children[0].renderOrder = order;
     this.transitionBaseOrders.delete(group);
+    disposeTileIndex(group);
     super.disposeMesh(group);
   }
 

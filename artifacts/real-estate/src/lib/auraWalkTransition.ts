@@ -1,6 +1,7 @@
+import { tileDrawPlan } from "./auraEntryDetail";
 import type { Position, Viewer } from "@photo-sphere-viewer/core";
 import type { EquirectangularTilesAdapter } from "@photo-sphere-viewer/equirectangular-tiles-adapter";
-import { getAuraSphereRadius } from "./auraTileAssets";
+import { getAuraSphereRadius, type AuraTilesAdapter } from "./auraTileAssets";
 
 type Panorama = ReturnType<EquirectangularTilesAdapter["createMesh"]>;
 type Vector = Panorama["position"];
@@ -9,6 +10,7 @@ type Layer = Panorama["children"][number] & {
   isMesh: true;
   geometry: {
     groups: DrawGroup[];
+    index: unknown;
     parameters?: { phiLength?: number; thetaLength?: number };
     getAttribute(name: string): { itemSize: number; array: Float32Array; needsUpdate: boolean };
   };
@@ -123,10 +125,10 @@ function skipEmptyTiles(mesh: Panorama, incoming: boolean, undo: Undo[]) {
   }
 }
 
-// Adjacent segments often share one tile. Submit each contiguous span once.
+// Each visible texture gets a single submission when the geometry is compatible.
 // Swap only the draw list for the synchronous WebGL render. Outside it PSV
 // always sees every original face, including when a pending tile resolves.
-function installTileBatch(viewer: Viewer) {
+export function installAuraTileBatch(viewer: Viewer) {
   type Draw = { render(scene: unknown, camera: unknown): void };
   const renderer = viewer.renderer as unknown as {
     mesh?: Panorama;
@@ -146,6 +148,15 @@ function installTileBatch(viewer: Viewer) {
     const groups = geometry?.groups;
     if (!mesh?.visible || !tiles?.visible || !Array.isArray(materials) || !geometry ||
         !groups?.length || groups.length !== materials.length || groups.length > 2048) return draw();
+    const plan = tileDrawPlan(mesh);
+    if (plan) {
+      const index = geometry.index;
+      geometry.index = plan.index;
+      geometry.groups = plan.spans;
+      try { return draw(); }
+      finally { geometry.groups = groups; geometry.index = index; }
+    }
+    // Alternative segment layouts retain the contiguous-span optimization.
     let count = 0;
     for (let i = 0; i < groups.length; i++) {
       const group = groups[i];
@@ -253,7 +264,11 @@ export function installAuraWalkTransition(viewer: Viewer) {
   const renderer = viewer.renderer as unknown as Renderer;
   const adapter = (viewer as unknown as { adapter: EquirectangularTilesAdapter }).adapter;
   const nativeTransition = renderer.transition;
-  let batch: ReturnType<typeof installTileBatch>;
+  let batch: ReturnType<typeof installAuraTileBatch>;
+  const prepareBatch = () => {
+    if (renderer.mesh?.children?.[1]?.visible) batch ??= installAuraTileBatch(viewer);
+  };
+  viewer.addEventListener("panorama-loaded", prepareBatch);
   let pending: Step | undefined;
   let stop: (() => void) | undefined;
   const clear = () => { pending = undefined; stop?.(); };
@@ -279,6 +294,7 @@ export function installAuraWalkTransition(viewer: Viewer) {
       const undo: Undo[] = [];
       const reset = () => { while (undo.length) undo.pop()!(); };
       let motion: ReturnType<typeof createMotion> = null;
+      let detail: ReturnType<AuraTilesAdapter["attachEntryDetail"]>;
       let view = departure;
       const track = () => {
         view = viewer.getPosition();
@@ -304,7 +320,7 @@ export function installAuraWalkTransition(viewer: Viewer) {
         // Begin only on real hotspot navigation. The same batching keeps the
         // newly arrived tiles cheap while they replace their preview.
         if (from.children?.[1]?.visible || data?.auraSource?.tiled) {
-          batch ??= installTileBatch(viewer);
+          batch ??= installAuraTileBatch(viewer);
         }
         const nativeOpacity = adapter.setTextureOpacity;
         let incoming: Panorama | undefined;
@@ -320,6 +336,9 @@ export function installAuraWalkTransition(viewer: Viewer) {
             if (!incoming) {
               incoming = mesh;
               if (!batch) skipEmptyTiles(from, false, undo);
+              if (data.auraSource?.tiled && isFullSphere(mesh) && isFullSphere(from)) {
+                detail = (adapter as AuraTilesAdapter).attachEntryDetail?.(mesh, arrival);
+              }
               skipEmptyTiles(mesh, true, undo);
               // In PSV 5 the unattached mesh is primed on an offscreen target.
               // Only its new base texture needs warming. Restore the source
@@ -336,7 +355,12 @@ export function installAuraWalkTransition(viewer: Viewer) {
                 motion = createMotion(viewer, from, mesh, step, departure, arrival, undo);
                 if (!motion) { disabled = true; reset(); }
               }
-              if (motion) blend = motion.tick(opacity, view, live.position);
+              if (motion) {
+                blend = motion.tick(opacity, view, live.position);
+                // Fade detail over the opaque destination only, never double-blend
+                // the outgoing scene or introduce a rectangular seam mid-fade.
+                if (detail && blend === 1) detail.show(smooth(clamp((travel(opacity) - 0.72) / 0.12, 0, 1)));
+              }
             } else if (opacity === 1) {
               // PSV reuses the outgoing parent for the destination on commit.
               // Restore before it swaps the meshes, including on very short runs.
@@ -376,9 +400,15 @@ export function installAuraWalkTransition(viewer: Viewer) {
     },
     clear,
     dispose() {
+      // A preview can remount in the same turn as a save. The plugin may
+      // still be resolving its first node before the loader or RAF even exists.
+      // Invalidate that request using PSV's own superseded-node guard.
+      const plugin = viewer.getPlugin("virtual-tour") as unknown as { state?: { loadingNode?: string | null } } | undefined;
+      if (plugin?.state?.loadingNode != null) plugin.state.loadingNode = null;
       // Stop PSV's pending RAF before the tiles adapter destroys its base adapter.
       viewer.state.transitionAnimation?.cancel?.();
       clear();
+      viewer.removeEventListener("panorama-loaded", prepareBatch);
       batch?.dispose();
       if (typeof nativeTransition === "function") renderer.transition = nativeTransition;
     },

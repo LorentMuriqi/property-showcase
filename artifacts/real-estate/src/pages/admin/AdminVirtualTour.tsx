@@ -1,7 +1,10 @@
+import { TourQualityChecks } from "@/components/admin/TourQualityChecks";
+import { entryReference, returnPlacement, type TourFinding } from "@/lib/auraTourChecks";
+import { getAuraDeviceProfile, hasAuraFramePressure } from "@/lib/auraPerformance";
 import { BulkSceneImportDialog } from "@/components/admin/BulkSceneImportDialog";
 import { buildTourImportRows, type TourImportScene, type TourImportResult } from "@/lib/tourImport";
 import { AuraTilesAdapter as EquirectangularAdapter, preloadAuraPanorama, hasAuraPanoramaCache } from "@/lib/auraTileAssets";
-import { installAuraWalkTransition } from "@/lib/auraWalkTransition";
+import { installAuraTileBatch, installAuraWalkTransition } from "@/lib/auraWalkTransition";
 import { useState, useEffect, useMemo, useRef, useCallback } from "react";
 import { useLocation, useParams } from "wouter";
 import {
@@ -108,6 +111,7 @@ type TargetViewCapture = {
   existingTargetPitch: number | null;
   suggestedOrientation: Orientation;
   suggestionSource: "saved" | "reverse_link" | "scene_start";
+  reference: ReturnType<typeof entryReference>;
   returnOrientation: Orientation | null;
 };
 
@@ -535,33 +539,7 @@ type NavigationTransitionOptions = typeof NAVIGATION_TRANSITION & {
 };
 
 
-const getDeviceProfile = (): DeviceProfile => {
-  const width = typeof window !== "undefined" ? window.innerWidth : 1200;
-  const memory =
-    typeof navigator !== "undefined" ? (navigator as any).deviceMemory || 4 : 4;
-  const cores =
-    typeof navigator !== "undefined" ? navigator.hardwareConcurrency || 4 : 4;
-  const connection =
-    typeof navigator !== "undefined" ? (navigator as any).connection : null;
-
-  const saveData = !!connection?.saveData;
-  const effectiveType = connection?.effectiveType || "";
-  const isSlowConnection =
-    saveData || effectiveType === "slow-2g" || effectiveType === "2g";
-
-  const isMobile = width <= 768;
-  const isLowMemory = memory <= 2 || cores <= 2;
-
-  return {
-    width,
-    memory,
-    cores,
-    isMobile,
-    isLowMemory,
-    isSlowConnection,
-    isDesktop: width >= 1024,
-  };
-};
+const getDeviceProfile = (): DeviceProfile => getAuraDeviceProfile();
 
 const getViewerResolution = () => {
   const profile = getDeviceProfile();
@@ -588,10 +566,10 @@ type PreloadPlan = {
   positionDebounceMs: number;
 };
 
-const getPreloadPlan = (): PreloadPlan => {
+const getPreloadPlan = (viewer: Viewer | null = null): PreloadPlan => {
   const profile = getDeviceProfile();
 
-  if (profile.isSlowConnection) {
+  if (profile.isSlowConnection || hasAuraFramePressure(viewer)) {
     return {
       immediate: 1,
       total: 2,
@@ -1061,6 +1039,7 @@ const shouldPluginPreloadLink = () => {
 };
 
 const installInteractiveTourTransition = (viewer: Viewer) => {
+const batch = installAuraTileBatch(viewer);
 // Preserve user rotation across the panorama coordinate change at arrival.
 const transitionRenderer = viewer.renderer as any;
 const originalRendererTransition = transitionRenderer.transition;
@@ -1092,6 +1071,7 @@ transitionRenderer.transition = function (textureData: any, options: any, transi
 
 return () => {
   stopTrackingTransition?.();
+  batch?.dispose();
   transitionRenderer.transition = originalRendererTransition;
 };
 };
@@ -1508,6 +1488,7 @@ const preloadScenePanoramaOnce = useCallback(
     const viewer = viewerRef.current as any;
     if (hasAuraPanoramaCache(viewer, src) || isPreparedRef.current?.(src)) return Promise.resolve();
     if (!viewer) return Promise.resolve();
+    if (!foreground && priority === "low" && (hasAuraFramePressure(viewer) || document.hidden)) return Promise.resolve();
     if (!foreground && (preloadRetryAfterRef.current.get(src) ?? 0) > Date.now()) return Promise.resolve();
     if (!preloadSchedulerRef.current) {
       preloadSchedulerRef.current = createTourPreloadScheduler(getPreloadPlan().immediate);
@@ -1665,7 +1646,7 @@ const warmSceneNeighborhood = useCallback(
       return;
     }
 
-    const plan = getPreloadPlan();
+    const plan = getPreloadPlan(viewerRef.current);
 
     const orderedTargetIds =
       getPrioritizedLinkedSceneIds(sceneId).slice(
@@ -1951,7 +1932,7 @@ const finishInitialLoad = () => {
    
 
     const deviceProfile = getDeviceProfile();
-    const lens = getTourLens(deviceProfile.isMobile);
+    const lens = getTourLens(deviceProfile.width <= 768);
     const hasTouchInput = navigator.maxTouchPoints > 0 && window.matchMedia("(pointer: coarse)").matches;
     const openingFov = lens.maxFov + (TOUR_MIN_FOV - lens.maxFov) * lens.openingZoom / 100;
 
@@ -2081,7 +2062,7 @@ type PreparingTexture = { src: string; claimed: boolean; promise: Promise<any | 
 const preparedTextures = new Map<string, PreparedTexture>();
 const tooLargeToPrepare = new Set<string>();
 const preparationCooldown = new Map<string, number>();
-const preparedLimit = deviceProfile.isLowMemory ? 0 : deviceProfile.isMobile ? 1 : 2;
+const preparedLimit = deviceProfile.isLowMemory ? 0 : deviceProfile.isMobile || deviceProfile.isSlowConnection ? 1 : 2;
 const preparedPixelBudget = (deviceProfile.isMobile ? 16 : 32) * 1024 * 1024;
 let preparingTexture: PreparingTexture | null = null;
 let preparationQueue: number[] = [];
@@ -2093,6 +2074,7 @@ const disposePrepared = (src: string) => {
   const entry = preparedTextures.get(src);
   if (!entry) return;
   preparedTextures.delete(src);
+  adapter.setPreparedPreviewPixels(usedPreparedPixels());
   adapter.disposeTexture(entry.data);
 };
 const abortTexture = () => Object.assign(new Error("Tour closed"), { name: "AbortError" });
@@ -2104,7 +2086,7 @@ const schedulePreparation = () => {
   if (disposed || navigationBusy || !preparedLimit || preparingTexture || !preparationQueue.length || document.hidden) return;
   cancelPreparationIdle = scheduleDelayedIdleTask(() => {
     cancelPreparationIdle = null;
-    if (disposed || navigationBusy || document.hidden) return;
+    if (disposed || navigationBusy || document.hidden || hasAuraFramePressure(viewer)) return;
     if (performance.now() - lastViewMovement < 300) { schedulePreparation(); return; }
     const id = preparationQueue.shift();
     const scene = id !== undefined ? getSceneById(id) : null;
@@ -2124,7 +2106,7 @@ const schedulePreparation = () => {
       if (disposed) { adapter.disposeTexture(data); return null; }
       // Ownership is transferred exactly once to setPanorama when clicked.
       if (job.claimed) return data;
-      if (navigationBusy || !wantedPreparedUrls.has(src)) { adapter.disposeTexture(data); return null; }
+      if (navigationBusy || hasAuraFramePressure(viewer) || !wantedPreparedUrls.has(src)) { adapter.disposeTexture(data); return null; }
       const img = data.texture?.image;
       const pixels = Number(img?.width) * Number(img?.height);
       if (!Number.isFinite(pixels) || pixels <= 0 || pixels > preparedPixelBudget) {
@@ -2135,6 +2117,7 @@ const schedulePreparation = () => {
       while (preparedTextures.size && usedPreparedPixels() + pixels > preparedPixelBudget) {
         disposePrepared(preparedTextures.keys().next().value!);
       }
+      adapter.setPreparedPreviewPixels(usedPreparedPixels() + pixels);
       // Upload at idle as well, when supported, so clicking avoids this work.
       try { (viewer.renderer as any).renderer?.initTexture?.(data.texture); } catch { /* Native transition can upload it. */ }
       preparedTextures.set(src, { data, pixels });
@@ -2172,6 +2155,7 @@ adapter.loadTexture = async function (panorama: any, loader = true, panoData?: a
     const ready = preparedTextures.get(panorama);
     if (ready) {
       preparedTextures.delete(panorama); // The viewer now owns and disposes it.
+      adapter.setPreparedPreviewPixels(usedPreparedPixels());
       return ready.data;
     }
     const pending = preparingTexture;
@@ -2874,7 +2858,7 @@ const createAdminEditorRuntime = (
   getScenes: () => Scene[],
 ) => {
   const profile = getDeviceProfile();
-  const lens = getTourLens(profile.isMobile);
+  const lens = getTourLens(profile.width <= 768);
   const queue = createTourPreloadScheduler(getPreloadPlan().immediate);
   const adapter = (viewer as any).adapter;
   const originalLoadTexture = adapter.loadTexture;
@@ -2882,7 +2866,7 @@ const createAdminEditorRuntime = (
   const prepared = new Map<string, { data: any; pixels: number }>();
   const tooLarge = new Set<string>();
   const retryAfter = new Map<string, number>();
-  const limit = profile.isLowMemory ? 0 : profile.isMobile ? 1 : 2;
+  const limit = profile.isLowMemory ? 0 : profile.isMobile || profile.isSlowConnection ? 1 : 2;
   const pixelBudget = (profile.isMobile ? 16 : 32) * 1024 * 1024;
   let disposed = false;
   let loading = false;
@@ -2914,7 +2898,7 @@ const createAdminEditorRuntime = (
     if (!limit || disposed || loading || preparing || !preparationQueue.length || document.hidden) return;
     cancelIdle = scheduleDelayedIdleTask(() => {
       cancelIdle = null;
-      if (disposed || loading || document.hidden) return;
+      if (disposed || loading || document.hidden || hasAuraFramePressure(viewer)) return;
       if (performance.now() - lastMovement < 300) { schedulePreparation(); return; }
       const src = preparationQueue.shift()!;
       if (prepared.has(src) || tooLarge.has(src) || !hasAuraPanoramaCache(viewer, src)) { schedulePreparation(); return; }
@@ -2960,7 +2944,7 @@ const createAdminEditorRuntime = (
     const ordered = [...(scene?.hotspots || [])].sort((a, b) =>
       Math.hypot(normalizeYaw(a.yaw - view.yaw), a.pitch - view.pitch) -
       Math.hypot(normalizeYaw(b.yaw - view.yaw), b.pitch - view.pitch));
-    const plan = getPreloadPlan();
+    const plan = getPreloadPlan(viewer);
     const ids = [...new Set(ordered.map((hotspot) => Number(hotspot.to_scene_id)))].filter((id) => !!sceneById(id)).slice(0, plan.total);
     const prepareIds = new Set(ids.slice(0, limit));
     const relevantSources = new Set(ids.slice(0, limit).map((id) => sceneById(id)?.image_url));
@@ -2977,7 +2961,7 @@ const createAdminEditorRuntime = (
     void (async () => {
       await Promise.all(ids.slice(0, plan.immediate).map((id) => load(id, 1)));
       for (const id of ids.slice(plan.immediate)) {
-        if (disposed || loading || sequence !== warmId) return;
+        if (disposed || loading || sequence !== warmId || document.hidden || hasAuraFramePressure(viewer)) return;
         await load(id, 0);
         await new Promise((resolve) => window.setTimeout(resolve, plan.gapMs));
       }
@@ -3149,6 +3133,8 @@ export default function AdminVirtualTour() {
   const [editorReadySceneId, setEditorReadySceneId] = useState<number | null>(null);
   const editorViewerLoadIdRef = useRef(0);
   const selectedSceneIdRef = useRef<number | null>(null);
+  const pendingReviewRef = useRef<Hotspot | null>(null);
+  const pendingReturnRef = useRef<{ sceneId: number; draft: PlacementDraft } | null>(null);
   const pendingEditorOrientationRef = useRef<PendingEditorOrientation | null>(null);
 
   const [isSavingStartView, setIsSavingStartView] = useState(false);
@@ -3554,12 +3540,22 @@ const { data: rawRecordData, error: recordError } = isClientTourEditor
 
   useEffect(() => {
     setViewerError("");
-    setIsPlacementMode(false);
-    resetDraft(false);
+    const pending = pendingReturnRef.current;
+    pendingReturnRef.current = null;
+    if (pending && pending.sceneId === selectedSceneId) {
+      setDraft(pending.draft);
+      setIsPlacementMode(true);
+    } else {
+      setIsPlacementMode(false);
+      resetDraft(false);
+    }
     setEditingHotspot(null);
     setIsEditingHotspotPlacement(false);
     setIsEditHotspotModalOpen(false);
     setCameraCenter(null);
+    const review = pendingReviewRef.current;
+    pendingReviewRef.current = null;
+    if (review && review.scene_id === selectedSceneId) openEditHotspot(review);
   }, [selectedSceneId, resetDraft]);
 
   useEffect(() => {
@@ -4381,10 +4377,7 @@ if (!confirmed) return;
         yaw: normalizeYaw(targetScene.initial_yaw ?? 0),
         pitch: clampPitch(targetScene.initial_pitch ?? 0),
       };
-      const reverseHotspot = targetScene.hotspots.find(
-        (candidate) =>
-          Number(candidate.to_scene_id) === Number(sourceScene.id),
-      );
+      const reference = entryReference(targetScene, hotspot);
       const savedOrientation =
         existingTargetYaw != null
           ? {
@@ -4392,12 +4385,7 @@ if (!confirmed) return;
               pitch: existingTargetPitch ?? targetSceneStart.pitch,
             }
           : null;
-      const reverseLinkOrientation = reverseHotspot
-        ? {
-            yaw: normalizeYaw(reverseHotspot.yaw + Math.PI),
-            pitch: targetSceneStart.pitch,
-          }
-        : null;
+      const reverseLinkOrientation = reference.orientation;
       const suggestedOrientation =
         savedOrientation || reverseLinkOrientation || targetSceneStart;
       const suggestionSource = savedOrientation
@@ -4416,6 +4404,7 @@ if (!confirmed) return;
         existingTargetPitch,
         suggestedOrientation,
         suggestionSource,
+        reference,
         returnOrientation,
       });
 
@@ -4879,7 +4868,7 @@ if (!confirmed) return;
     try {
       if (!viewer) {
         const profile = getDeviceProfile();
-        const lens = getTourLens(profile.isMobile);
+        const lens = getTourLens(profile.width <= 768);
         Cache.enabled = true; Cache.ttl = 30 * 60; Cache.maxItems = getCacheMaxItems();
         viewer = new Viewer({
           container: editorContainerRef.current,
@@ -5118,6 +5107,53 @@ if (!confirmed) return;
     }
 
     setSelectedSceneId(sceneId);
+  };
+
+  const reviewBusy = !!targetViewCapture || isPlacementMode || isEditingHotspotPlacement ||
+    !!editingHotspot || isSavingHotspot || isSavingHotspotEdit || isSavingTargetView || isSavingScene;
+
+  const reviewFinding = (finding: TourFinding) => {
+    if (reviewBusy) return;
+    const source = scenes.find(item => item.id === finding.sceneId);
+    if (!source) return;
+    const link = source.hotspots.find(item => item.id === finding.hotspotId);
+    if (finding.action === "image") { openEditScene(source); return; }
+    if ((draft.to_scene_id !== "" || draft.label.trim()) &&
+        !window.confirm("Ke një hotspot të papërfunduar. Ta lësh atë dhe të hapësh sugjerimin?")) return;
+    if (finding.action === "return" && link) {
+      const to = scenes.find(scene => scene.id === link.to_scene_id);
+      if (!to || to.hotspots.some(other => other.to_scene_id === source.id)) return;
+      if (!to.image_url.trim()) { openEditScene(to); return; }
+      const position = returnPlacement(link);
+      const next: PlacementDraft = {
+        to_scene_id: source.id, label: getSmartHotspotLabel(source.title),
+        yaw: position?.yaw ?? null, pitch: position?.pitch ?? null,
+      };
+      if (selectedSceneId === to.id) {
+        setDraft(next);
+        setIsPlacementMode(true);
+        if (position && editorRuntimeRef.current?.isReadyFor(to.id)) editorViewerRef.current?.rotate(position);
+      } else {
+        pendingReturnRef.current = { sceneId: to.id, draft: next };
+        if (position) pendingEditorOrientationRef.current = { sceneId: to.id, orientation: position };
+        setSelectedSceneId(to.id);
+      }
+      toast({
+        title: "Kthimi drejt " + source.title,
+        description: position ? "Pika e kuqe është një vlerësim. Kontrolloje dhe rregulloje përpara ruajtjes." :
+          "Vendose me dorë pikën e kthimit në qendër të pamjes. Ende nuk është ruajtur.",
+      });
+    } else if (finding.action === "calibrate" && link) {
+      startTargetViewCapture(link);
+    } else if (finding.action === "edit" && link) {
+      setSelectedSceneId(source.id);
+      // Open the form after the scene-change effect has cleared the previous editor.
+      if (source.id !== selectedSceneId) pendingReviewRef.current = link;
+      else openEditHotspot(link);
+    } else {
+      handleSelectScene(source.id);
+    }
+    editorSectionRef.current?.scrollIntoView({ behavior: "smooth", block: "start" });
   };
 
   const handleGuidedHotspotAction = async () => {
@@ -5584,6 +5620,8 @@ if (!confirmed) return;
           </div>
         </div>
 
+        <TourQualityChecks scenes={scenes} busy={reviewBusy} onReview={reviewFinding} />
+
         {((!isClientTourEditor && computedTourStatus === "published") ||
           (isClientTourEditor && computedTourStatus === "active")) && (
           <div className="glass-panel p-6 rounded-2xl border border-primary/20">
@@ -5901,11 +5939,38 @@ if (!confirmed) return;
                             ? "Po rihapet kalibrimi ekzistues për rregullim të imët."
                             : targetViewCapture.suggestionSource === "reverse_link"
                               ? "Sistemi e ka kthyer automatikisht drejtimin 180° nga hotspot-i i kthimit."
-                              : "Nuk ka lidhje të kundërt; kontrolloje dhe rrotulloje manualisht."}
+                              : targetViewCapture.reference.count > 1
+                                ? "Ka disa pika kthimi. Zgjidh me dorë drejtimin për këtë hyrje."
+                                : "Nuk ka pikë unike kthimi. Kontrolloje këndin me dorë."}
                         </div>
                       </div>
                     </div>
 
+                    {targetViewCapture.reference.orientation && (
+                      <div className="flex flex-wrap gap-3 items-center rounded-xl border border-primary/20 p-3 bg-background/40">
+                        <p className="flex-1 basis-52 text-xs text-muted-foreground">
+                          {targetViewCapture.reference.deviation !== null
+                            ? "Drejtimi i ruajtur ndryshon " + targetViewCapture.reference.deviation + "° nga sugjerimi. "
+                            : "Drejtimi u vlerësua nga pika e vetme e kthimit. "}
+                          Provoje në pamje. Ndryshimi ruhet vetëm kur klikon “Ruaj dhe kthehu”.
+                        </p>
+                        <button type="button" disabled={isSavingTargetView || editorReadySceneId !== selectedScene.id}
+                          className="text-xs px-3 py-2 rounded-lg border border-primary/30 text-primary disabled:opacity-50"
+                          onClick={() => {
+                            const orientation = targetViewCapture.reference.orientation;
+                            if (orientation) editorViewerRef.current?.rotate(orientation);
+                          }}>
+                          Provo sugjerimin
+                        </button>
+                        {targetViewCapture.existingTargetYaw !== null && (
+                          <button type="button" disabled={isSavingTargetView || editorReadySceneId !== selectedScene.id}
+                            className="text-xs px-3 py-2 rounded-lg border border-border disabled:opacity-50"
+                            onClick={() => editorViewerRef.current?.rotate(targetViewCapture.suggestedOrientation)}>
+                            Kthe këndin e ruajtur
+                          </button>
+                        )}
+                      </div>
+                    )}
                     <div className="flex flex-wrap gap-2">
                       <button
                         type="button"
@@ -6096,7 +6161,7 @@ if (!confirmed) return;
                     <button
                       type="button"
                       onClick={handleGuidedHotspotAction}
-                      disabled={draft.to_scene_id === "" || isSavingHotspot}
+                      disabled={draft.to_scene_id === "" || isSavingHotspot || (isPlacementMode && editorReadySceneId !== selectedScene.id)}
                       className="px-5 py-3 rounded-xl bg-primary text-black font-bold inline-flex items-center gap-2 disabled:opacity-50 disabled:cursor-not-allowed"
                     >
                       {draft.yaw !== null && draft.pitch !== null ? (

@@ -1,3 +1,4 @@
+import { getAuraDeviceProfile, hasAuraFramePressure } from "@/lib/auraPerformance";
 import { AuraTilesAdapter as EquirectangularAdapter, preloadAuraPanorama, hasAuraPanoramaCache } from "@/lib/auraTileAssets";
 import { installAuraWalkTransition } from "@/lib/auraWalkTransition";
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
@@ -173,33 +174,7 @@ type NavigationTransitionOptions = typeof NAVIGATION_TRANSITION & {
 };
 
 
-const getDeviceProfile = (): DeviceProfile => {
-  const width = typeof window !== "undefined" ? window.innerWidth : 1200;
-  const memory =
-    typeof navigator !== "undefined" ? (navigator as any).deviceMemory || 4 : 4;
-  const cores =
-    typeof navigator !== "undefined" ? navigator.hardwareConcurrency || 4 : 4;
-  const connection =
-    typeof navigator !== "undefined" ? (navigator as any).connection : null;
-
-  const saveData = !!connection?.saveData;
-  const effectiveType = connection?.effectiveType || "";
-  const isSlowConnection =
-    saveData || effectiveType === "slow-2g" || effectiveType === "2g";
-
-  const isMobile = width <= 768;
-  const isLowMemory = memory <= 2 || cores <= 2;
-
-  return {
-    width,
-    memory,
-    cores,
-    isMobile,
-    isLowMemory,
-    isSlowConnection,
-    isDesktop: width >= 1024,
-  };
-};
+const getDeviceProfile = (): DeviceProfile => getAuraDeviceProfile();
 
 const getViewerResolution = () => {
   const profile = getDeviceProfile();
@@ -226,10 +201,10 @@ type PreloadPlan = {
   positionDebounceMs: number;
 };
 
-const getPreloadPlan = (): PreloadPlan => {
+const getPreloadPlan = (viewer: Viewer | null = null): PreloadPlan => {
   const profile = getDeviceProfile();
 
-  if (profile.isSlowConnection) {
+  if (profile.isSlowConnection || hasAuraFramePressure(viewer)) {
     return {
       immediate: 1,
       total: 2,
@@ -986,6 +961,7 @@ const preloadScenePanoramaOnce = useCallback(
     const viewer = viewerRef.current as any;
     if (hasAuraPanoramaCache(viewer, src) || isPreparedRef.current?.(src)) return Promise.resolve();
     if (!viewer) return Promise.resolve();
+    if (!foreground && priority === "low" && (hasAuraFramePressure(viewer) || document.hidden)) return Promise.resolve();
     if (!foreground && (preloadRetryAfterRef.current.get(src) ?? 0) > Date.now()) return Promise.resolve();
     if (!preloadSchedulerRef.current) {
       preloadSchedulerRef.current = createTourPreloadScheduler(getPreloadPlan().immediate);
@@ -1143,7 +1119,7 @@ const warmSceneNeighborhood = useCallback(
       return;
     }
 
-    const plan = getPreloadPlan();
+    const plan = getPreloadPlan(viewerRef.current);
 
     const orderedTargetIds =
       getPrioritizedLinkedSceneIds(sceneId).slice(
@@ -1429,7 +1405,7 @@ const finishInitialLoad = () => {
    
 
     const deviceProfile = getDeviceProfile();
-    const lens = getTourLens(deviceProfile.isMobile);
+    const lens = getTourLens(deviceProfile.width <= 768);
     const hasTouchInput = navigator.maxTouchPoints > 0 && window.matchMedia("(pointer: coarse)").matches;
     const openingFov = lens.maxFov + (TOUR_MIN_FOV - lens.maxFov) * lens.openingZoom / 100;
 
@@ -1559,7 +1535,7 @@ type PreparingTexture = { src: string; claimed: boolean; promise: Promise<any | 
 const preparedTextures = new Map<string, PreparedTexture>();
 const tooLargeToPrepare = new Set<string>();
 const preparationCooldown = new Map<string, number>();
-const preparedLimit = deviceProfile.isLowMemory ? 0 : deviceProfile.isMobile ? 1 : 2;
+const preparedLimit = deviceProfile.isLowMemory ? 0 : deviceProfile.isMobile || deviceProfile.isSlowConnection ? 1 : 2;
 const preparedPixelBudget = (deviceProfile.isMobile ? 16 : 32) * 1024 * 1024;
 let preparingTexture: PreparingTexture | null = null;
 let preparationQueue: number[] = [];
@@ -1571,6 +1547,7 @@ const disposePrepared = (src: string) => {
   const entry = preparedTextures.get(src);
   if (!entry) return;
   preparedTextures.delete(src);
+  adapter.setPreparedPreviewPixels(usedPreparedPixels());
   adapter.disposeTexture(entry.data);
 };
 const abortTexture = () => Object.assign(new Error("Tour closed"), { name: "AbortError" });
@@ -1582,7 +1559,7 @@ const schedulePreparation = () => {
   if (disposed || navigationBusy || !preparedLimit || preparingTexture || !preparationQueue.length || document.hidden) return;
   cancelPreparationIdle = scheduleDelayedIdleTask(() => {
     cancelPreparationIdle = null;
-    if (disposed || navigationBusy || document.hidden) return;
+    if (disposed || navigationBusy || document.hidden || hasAuraFramePressure(viewer)) return;
     if (performance.now() - lastViewMovement < 300) { schedulePreparation(); return; }
     const id = preparationQueue.shift();
     const scene = id !== undefined ? getSceneById(id) : null;
@@ -1602,7 +1579,7 @@ const schedulePreparation = () => {
       if (disposed) { adapter.disposeTexture(data); return null; }
       // Ownership is transferred exactly once to setPanorama when clicked.
       if (job.claimed) return data;
-      if (navigationBusy || !wantedPreparedUrls.has(src)) { adapter.disposeTexture(data); return null; }
+      if (navigationBusy || hasAuraFramePressure(viewer) || !wantedPreparedUrls.has(src)) { adapter.disposeTexture(data); return null; }
       const img = data.texture?.image;
       const pixels = Number(img?.width) * Number(img?.height);
       if (!Number.isFinite(pixels) || pixels <= 0 || pixels > preparedPixelBudget) {
@@ -1613,6 +1590,7 @@ const schedulePreparation = () => {
       while (preparedTextures.size && usedPreparedPixels() + pixels > preparedPixelBudget) {
         disposePrepared(preparedTextures.keys().next().value!);
       }
+      adapter.setPreparedPreviewPixels(usedPreparedPixels() + pixels);
       // Upload at idle as well, when supported, so clicking avoids this work.
       try { (viewer.renderer as any).renderer?.initTexture?.(data.texture); } catch { /* Native transition can upload it. */ }
       preparedTextures.set(src, { data, pixels });
@@ -1650,6 +1628,7 @@ adapter.loadTexture = async function (panorama: any, loader = true, panoData?: a
     const ready = preparedTextures.get(panorama);
     if (ready) {
       preparedTextures.delete(panorama); // The viewer now owns and disposes it.
+      adapter.setPreparedPreviewPixels(usedPreparedPixels());
       return ready.data;
     }
     const pending = preparingTexture;
