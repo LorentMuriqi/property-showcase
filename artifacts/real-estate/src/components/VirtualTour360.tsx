@@ -1,5 +1,5 @@
 import { getAuraDeviceProfile, hasAuraFramePressure } from "@/lib/auraPerformance";
-import { AuraTilesAdapter as EquirectangularAdapter, preloadAuraPanorama, hasAuraPanoramaCache } from "@/lib/auraTileAssets";
+import { AuraTilesAdapter as EquirectangularAdapter, preloadAuraPanorama, hasAuraPanoramaCache, resolveAuraHotspotView } from "@/lib/auraTileAssets";
 import { installAuraWalkTransition } from "@/lib/auraWalkTransition";
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
@@ -849,82 +849,18 @@ displayPitch: hotspot.pitch,
     [getSceneById],
   );
 
-  const getDirectHotspotEntryOrientation = useCallback(
-    (targetSceneId: number, link: any | null): Orientation | null => {
-      const targetYaw = toFiniteNumber(link?.data?.targetYaw);
-      if (targetYaw === null) return null;
-
-      const targetPitch = toFiniteNumber(link?.data?.targetPitch);
-      const sceneStart = getSceneStartOrientation(targetSceneId);
-
-      return {
-        yaw: normalizeYaw(targetYaw),
-        pitch: clampPitch(targetPitch ?? sceneStart?.pitch ?? 0),
-      };
-    },
-    [getSceneStartOrientation],
-  );
-
-  const getReverseHotspotEntryOrientation = useCallback(
-    (targetSceneId: number, sourceSceneId?: number | null): Orientation | null => {
-      const sourceId = toFiniteNumber(sourceSceneId);
-      if (sourceId === null) return null;
-
-      const targetScene = getSceneById(targetSceneId);
-      if (!targetScene) return null;
-
-      const reverseHotspots = targetScene.hotspots.filter(
-        (hotspot) => getRuntimeHotspotTargetSceneId(hotspot as RuntimeHotspot) === Number(sourceId),
-      );
-      // Multiple return links are ambiguous: use the saved entry view instead.
-      const reverseHotspot = reverseHotspots.length === 1 ? reverseHotspots[0] : null;
-
-      const reverseYaw = reverseHotspot
-        ? getRuntimeHotspotYaw(reverseHotspot as RuntimeHotspot)
-        : null;
-      if (reverseYaw === null) return null;
-
-      const sceneStart = getSceneStartOrientation(targetSceneId);
-
-      // If B has a hotspot back to A, entering B from A should face forward into B,
-      // not back toward the door we came from. Therefore we use the opposite yaw.
-      return {
-        yaw: normalizeYaw(reverseYaw + Math.PI),
-        pitch: clampPitch(sceneStart?.pitch ?? 0),
-      };
-    },
-    [getSceneById, getSceneStartOrientation],
-  );
-
   const getNavigationEntryOrientation = useCallback(
-    (targetSceneId: number, link: any | null): Orientation | null => {
-      const directSavedOrientation = getDirectHotspotEntryOrientation(targetSceneId, link);
-      if (directSavedOrientation) return directSavedOrientation;
-
-      // Only hotspot navigation may use a reverse-link fallback. Map/gallery clicks should
-      // open the scene with its own start view instead of guessing from the current scene.
-      const sourceSceneId = toFiniteNumber(link?.data?.fromSceneId) ?? currentSceneRef.current?.id;
-      const reverseOrientation = link
-        ? getReverseHotspotEntryOrientation(targetSceneId, sourceSceneId)
-        : null;
-
-      if (reverseOrientation) {
-        const departure = viewerRef.current?.getPosition();
-        const sourceYaw = toFiniteNumber(link?.data?.rawYaw ?? link?.position?.yaw);
-        if (departure && sourceYaw !== null) {
-          // Preserve where the visitor is looking relative to the travel direction.
-          // A saved targetYaw above remains authoritative.
-          return {
-            yaw: normalizeYaw(reverseOrientation.yaw + normalizeYaw(departure.yaw - sourceYaw)),
-            pitch: clampPitch(departure.pitch),
-          };
-        }
-        return reverseOrientation;
-      }
-
-      return getSceneStartOrientation(targetSceneId);
+    (targetSceneId: number, link: any | null, departure?: Orientation): Orientation | null => {
+      // Gallery, map and initial navigation retain the authored start view.
+      if (!link) return getSceneStartOrientation(targetSceneId);
+      const view = departure ?? viewerRef.current?.getPosition();
+      if (!view) return getSceneStartOrientation(targetSceneId);
+      const fromId = toFiniteNumber(link.data?.fromSceneId) ?? currentSceneRef.current?.id;
+      return resolveAuraHotspotView(view, link, String(fromId), () =>
+        nodes.find(node => node.id === String(targetSceneId)),
+      );
     },
-    [getDirectHotspotEntryOrientation, getReverseHotspotEntryOrientation, getSceneStartOrientation],
+    [getSceneStartOrientation, nodes],
   );
 
   const preloadBrowserImageOnce = useCallback(
@@ -1685,21 +1621,22 @@ vtPlugin.setCurrentNode = async (
   cancelPreparationIdle = null;
 
   try {
+    if (fromLink) walk.stopInertia();
     // Reuse the existing blob request. The viewer then decodes the destination
     // and starts its native transition only once the texture is available.
     await preloadScenePanoramaOnce(targetSceneId, "high", true);
     if (disposed) return false;
     departure = viewer.getPosition();
     entryZoom = viewer.getZoomLevel();
-    // Without calibration, avoid the plugin's default of looking down at the floor marker.
-    const entry = options?.rotateTo ?? getNavigationEntryOrientation(targetScene.id, fromLink ?? null)
+    // Use the same camera sample for the target bearing and the animation.
+    const entry = options?.rotateTo ?? getNavigationEntryOrientation(targetScene.id, fromLink ?? null, departure)
       ?? (fromLink ? departure : null);
     const reducedMotion = prefersReducedTourMotion();
     const sourceYaw = toFiniteNumber(fromLink?.data?.rawYaw ?? fromLink?.position?.yaw);
     const sourcePitch = toFiniteNumber(fromLink?.data?.rawPitch ?? fromLink?.position?.pitch);
-    // Only a real link provides a travel direction. Gallery/map jumps keep their native fade.
-    if (!reducedMotion && sourceScene && sourceYaw !== null && sourcePitch !== null) {
-      walk.prepare(sourceYaw, sourcePitch, departure, Number(sourceScene.id), targetScene.hotspots);
+    // Reduced motion still follows the visitor's gaze, without the spatial walk.
+    if (fromLink && !options?.rotateTo && sourceScene && sourceYaw !== null && sourcePitch !== null) {
+      walk.prepare(sourceYaw, sourcePitch, departure, Number(sourceScene.id), targetScene.hotspots, !reducedMotion);
     }
     // Keep dragging available; navigationBusy still prevents duplicate jumps.
     host.setAttribute("aria-busy", "true");

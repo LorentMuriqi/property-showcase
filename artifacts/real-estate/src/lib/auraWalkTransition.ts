@@ -18,7 +18,7 @@ type Layer = Panorama["children"][number] & {
 };
 type BlankMaterial = { visible: boolean; transparent: boolean; opacity: number; map?: unknown };
 type Link = Position & { toSceneId?: number; to_scene_id?: number | null };
-type Step = Position & { back?: Position; start: Position };
+type Step = Position & { back?: Position; startYaw: number; animate: boolean };
 type TransitionOptions = { position?: Position; sphereCorrection?: unknown };
 type Transition = { rotation?: boolean; effect?: string };
 type Renderer = {
@@ -195,7 +195,7 @@ export function installAuraTileBatch(viewer: Viewer) {
 // The camera remains owned by PSV, including live dragging. Move its two
 // temporary frames of reference, never the viewer's FOV or the markers.
 function createMotion(viewer: Viewer, from: Panorama, to: Panorama, step: Step,
-    departure: Position, arrival: Position, undo: Undo[]) {
+    yawOffset: number, undo: Undo[]) {
   const a = from.parent, b = to.parent;
   const radius = getAuraSphereRadius(from);
   if (!a || !b || a === b || a.parent !== b.parent || !a.quaternion || !b.quaternion ||
@@ -213,45 +213,27 @@ function createMotion(viewer: Viewer, from: Panorama, to: Panorama, step: Step,
     from.visible = showA; to.visible = showB;
   });
 
-  const heading = arc(step.yaw - departure.yaw);
-  const backHeading = step.back ? step.back.yaw + Math.PI : arrival.yaw + heading;
-  // A unique reverse link registers the two panorama headings. Ease into a
-  // saved entry direction without forcing a spin when calibration is unusual.
-  const turn = clamp(arc(arrival.yaw + heading - backHeading), -0.70, 0.70);
-  const tilt = clamp(arrival.pitch - departure.pitch, -0.42, 0.42);
+  // Register the two panoramas once. The return marker only estimates
+  // distance. It must never turn the camera away from a calibrated heading.
   const axis = (yaw: number) => viewer.dataHelper.sphericalCoordsToVector3({ yaw, pitch: 0 }).normalize();
-  const out = axis(step.yaw), into = axis(arrival.yaw + heading - turn);
+  const out = axis(step.yaw), into = axis(step.yaw + yawOffset);
   const distance = stride(step);
   // Fit the entire proxy, including its displaced centre, inside PSV's far plane.
   const scale = radius * 0.42;
   if (!project(from, out, -distance / 2, scale, undo) ||
       !project(to, into, distance / 2, scale, undo)) return null;
 
-  const up = out.clone().set(0, 1, 0), right = out.clone().set(1, 0, 0);
-  const temp = qa.clone();
-  let progress = 0;
-  const pose = (view: Position, target: Position) => {
-    // Map each scene's local bearing to the current camera basis. Recompute
-    // the pitch axis on drag so the hand-off has no roll or heading snap.
-    const align = (group: typeof a, yaw: number, deltaPitch: number) => {
-      group.quaternion.setFromAxisAngle(up, -view.yaw)
-        .multiply(temp.setFromAxisAngle(right, deltaPitch))
-        .multiply(temp.setFromAxisAngle(up, yaw));
-    };
-    align(a, view.yaw + progress * turn, progress * tilt);
-    align(b, target.yaw - (1 - progress) * turn, target.pitch - view.pitch - (1 - progress) * tilt);
-    a.position.copy(out).applyQuaternion(a.quaternion).multiplyScalar(-progress * distance * scale).add(start);
-    b.position.copy(into).applyQuaternion(b.quaternion).multiplyScalar((1 - progress) * distance * scale).add(end);
-  };
-
+  // Both centres move along the same world axis. Only PSV moves the
+  // camera, so looking around while walking cannot add roll or pitch drift.
+  b.quaternion.setFromAxisAngle(out.clone().set(0, 1, 0), yawOffset);
   return {
-    pose,
-    tick(opacity: number, view: Position, target: Position) {
-      progress = travel(clamp(opacity, 0, 1));
+    tick(opacity: number) {
+      const progress = travel(clamp(opacity, 0, 1));
+      a.position.copy(out).multiplyScalar(-progress * distance * scale).add(start);
+      b.position.copy(out).multiplyScalar((1 - progress) * distance * scale).add(end);
       const blend = smooth(clamp((progress - 0.28) / 0.44, 0, 1));
       from.visible = showA && blend < 1;
       to.visible = showB && blend > 0;
-      pose(view, target);
       return blend;
     },
   };
@@ -284,23 +266,21 @@ export function installAuraWalkTransition(viewer: Viewer) {
       }
 
       const departure = viewer.getPosition();
-      const arrival = { ...entry };
-      if (step) {
-        // Include motion while the destination was decoding.
-        arrival.yaw = arc(entry.yaw + arc(departure.yaw - step.start.yaw));
-        arrival.pitch = pitch(entry.pitch + departure.pitch - step.start.pitch);
-      }
+      // Carry the same horizontal offset through decoding, the entire fade
+      // and the final camera hand-off. Copy absolute pitch to avoid drift.
+      const yawOffset = arc(entry.yaw - (step?.startYaw ?? departure.yaw));
+      const arrival = step
+        ? { yaw: arc(departure.yaw + yawOffset), pitch: departure.pitch }
+        : { ...entry };
       const live = { ...options, position: { ...arrival } };
       const undo: Undo[] = [];
       const reset = () => { while (undo.length) undo.pop()!(); };
       let motion: ReturnType<typeof createMotion> = null;
       let detail: ReturnType<AuraTilesAdapter["attachEntryDetail"]>;
-      let view = departure;
       const track = () => {
-        view = viewer.getPosition();
-        live.position.yaw = arc(arrival.yaw + arc(view.yaw - departure.yaw));
-        live.position.pitch = pitch(arrival.pitch + view.pitch - departure.pitch);
-        motion?.pose(view, live.position);
+        const view = viewer.getPosition();
+        live.position.yaw = arc(view.yaw + yawOffset);
+        live.position.pitch = step ? view.pitch : pitch(arrival.pitch + view.pitch - departure.pitch);
       };
       const finish = () => {
         if (stop !== finish) return;
@@ -315,7 +295,7 @@ export function installAuraWalkTransition(viewer: Viewer) {
       const from = renderer.mesh;
       let priming = true;
       let warmupMesh: Panorama | undefined;
-      if (step && from && transition.effect === "fade" && !options.sphereCorrection &&
+      if (step?.animate && from && transition.effect === "fade" && !options.sphereCorrection &&
           Math.abs(arc(step.yaw - departure.yaw)) < halfPi && typeof adapter.setTextureOpacity === "function") {
         // Begin only on real hotspot navigation. The same batching keeps the
         // newly arrived tiles cheap while they replace their preview.
@@ -352,11 +332,11 @@ export function installAuraWalkTransition(viewer: Viewer) {
             // attached. Wait for the native animation's first real tick.
             if (mesh.parent && opacity < 1) {
               if (!motion) {
-                motion = createMotion(viewer, from, mesh, step, departure, arrival, undo);
+                motion = createMotion(viewer, from, mesh, step, yawOffset, undo);
                 if (!motion) { disabled = true; reset(); }
               }
               if (motion) {
-                blend = motion.tick(opacity, view, live.position);
+                blend = motion.tick(opacity);
                 // Fade detail over the opaque destination only, never double-blend
                 // the outgoing scene or introduce a rectangular seam mid-fade.
                 if (detail && blend === 1) detail.show(smooth(clamp((travel(opacity) - 0.72) / 0.12, 0, 1)));
@@ -391,12 +371,17 @@ export function installAuraWalkTransition(viewer: Viewer) {
   }
 
   return {
-    prepare(yaw: number, elevation: number, start: Position, sourceId: number, links: readonly Link[]) {
+    stopInertia() {
+      // Stop the previous swipe as soon as PSV accepts a hotspot. Its
+      // usual stop after texture decoding can be much later on a slow link.
+      (viewer as Viewer & { stopAll?: () => unknown }).stopAll?.();
+    },
+    prepare(yaw: number, elevation: number, start: Position, sourceId: number, links: readonly Link[], animate = true) {
       if (!Number.isFinite(yaw) || !Number.isFinite(elevation)) return;
       const reverse = links.filter(link => Number(link.toSceneId ?? link.to_scene_id) === sourceId);
       const back = reverse.length === 1 && Number.isFinite(reverse[0].yaw) && Number.isFinite(reverse[0].pitch)
         ? reverse[0] : undefined;
-      pending = { yaw, pitch: elevation, start, back };
+      pending = { yaw, pitch: elevation, startYaw: start.yaw, back, animate };
     },
     clear,
     dispose() {

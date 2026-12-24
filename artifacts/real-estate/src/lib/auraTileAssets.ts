@@ -263,6 +263,34 @@ const linkAngles = (link: VirtualTourLink) => {
 };
 
 /**
+ * One heading transform for the public viewer, admin preview and entry tiles.
+ * The saved yaw describes straight ahead along the link. Marker elevation
+ * locates a floor point, and the saved pitch is only an editor reference.
+ */
+export function resolveAuraHotspotView(
+  view: TourPosition,
+  link: VirtualTourLink,
+  fromId: string,
+  destination: () => VirtualTourNode | undefined,
+): TourPosition {
+  const sourceYaw = linkAngles(link).yaw;
+  let forward = finite(link.data?.targetYaw);
+  if (forward === null) {
+    // Avoid a destination lookup on calibrated links. Never guess which of
+    // several return links is the counterpart of this one.
+    const target = destination();
+    const back = target?.links?.filter(item => item.nodeId === fromId) ?? [];
+    const reverse = back.length === 1 ? linkAngles(back[0]).yaw : null;
+    forward = reverse === null ? finite(target?.data?.initialYaw) : reverse + Math.PI;
+  }
+  const offset = sourceYaw === null ? 0 : shortArc(view.yaw - sourceYaw);
+  return {
+    yaw: forward === null ? view.yaw : shortArc(forward + offset),
+    pitch: view.pitch,
+  };
+}
+
+/**
  * The existing request and byte limits also apply to centre detail. Only the
  * first resident tiles are decoded at idle. Visible loads always take priority.
  */
@@ -444,20 +472,6 @@ class AuraEntryTilePreloader {
     this.files.delete(file.url);
   }
 
-  private entry(node: VirtualTourNode, from: VirtualTourNode, link: VirtualTourLink): TourPosition | null {
-    const yaw = finite(link.data?.targetYaw);
-    const initialYaw = finite(node.data?.initialYaw), initialPitch = finite(node.data?.initialPitch);
-    if (yaw !== null) return { yaw, pitch: finite(link.data?.targetPitch) ?? initialPitch ?? 0 };
-    const back = node.links?.filter((item) => item.nodeId === from.id) ?? [];
-    const reverseYaw = back.length === 1 ? linkAngles(back[0]).yaw : null;
-    const departureYaw = linkAngles(link).yaw;
-    if (reverseYaw !== null && departureYaw !== null) {
-      const position = this.viewer.getPosition();
-      return { yaw: reverseYaw + Math.PI + shortArc(position.yaw - departureYaw), pitch: position.pitch };
-    }
-    return initialYaw !== null && initialPitch !== null ? { yaw: initialYaw, pitch: initialPitch } : null;
-  }
-
   private tiles(panorama: TilesPanorama, position: TourPosition): EntryTile[] {
     if (!panorama.baseUrl || !("levels" in panorama)) return [];
     const { hFov, vFov, size } = this.viewer.state;
@@ -523,8 +537,8 @@ class AuraEntryTilePreloader {
       // Reuse only a manifest and preview already prepared by the existing queue.
       // No speculative manifest, original JPG or preview requests are added here.
       if (!resolved?.tiled || !resolved.panorama.baseUrl || !Cache.get(resolved.panorama.baseUrl, resolved.panorama.baseUrl)) continue;
-      const entry = this.entry(node, from, link);
-      if (entry) plans.push({ source: node.panorama, tiles: this.tiles(resolved.panorama, entry) });
+      const entry = resolveAuraHotspotView(position, link, from.id, () => node);
+      plans.push({ source: node.panorama, tiles: this.tiles(resolved.panorama, entry) });
     }
     return plans;
   }

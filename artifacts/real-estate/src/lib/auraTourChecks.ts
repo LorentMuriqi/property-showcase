@@ -91,8 +91,6 @@ export function checkTour(scenes: readonly CheckScene[]): TourFinding[] {
       if (!valid(link.target_yaw) || !valid(link.target_pitch)) notes.push("Hyrja nuk është kalibruar.");
       if (ref.count > 1) notes.push("Ka disa pika kthimi. Zgjidh këndin me dorë.");
       if (ref.deviation !== null && ref.deviation > 55) notes.push("Këndi i ruajtur ndryshon " + ref.deviation + "° nga sugjerimi i bazuar te pika e kthimit.");
-      if (valid(link.target_pitch) && Math.abs(link.target_pitch) > .70)
-        notes.push("Pamja e hyrjes anon " + degrees(link.target_pitch) + "° " + (link.target_pitch > 0 ? "lart." : "poshtë."));
       if (notes.length) add(scene, "direction", "Drejt " + targetName + ". " + notes.join(" "), "calibrate", link);
       if (Math.abs(link.pitch) > 1.38) add(scene, "direction", "Pika drejt " + targetName + " është pothuajse vertikale.", "edit", link);
     }

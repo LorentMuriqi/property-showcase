@@ -3,7 +3,7 @@ import { entryReference, returnPlacement, type TourFinding } from "@/lib/auraTou
 import { getAuraDeviceProfile, hasAuraFramePressure } from "@/lib/auraPerformance";
 import { BulkSceneImportDialog } from "@/components/admin/BulkSceneImportDialog";
 import { buildTourImportRows, type TourImportScene, type TourImportResult } from "@/lib/tourImport";
-import { AuraTilesAdapter as EquirectangularAdapter, preloadAuraPanorama, hasAuraPanoramaCache } from "@/lib/auraTileAssets";
+import { AuraTilesAdapter as EquirectangularAdapter, preloadAuraPanorama, hasAuraPanoramaCache, resolveAuraHotspotView } from "@/lib/auraTileAssets";
 import { installAuraTileBatch, installAuraWalkTransition } from "@/lib/auraWalkTransition";
 import { useState, useEffect, useMemo, useRef, useCallback } from "react";
 import { useLocation, useParams } from "wouter";
@@ -100,6 +100,8 @@ type Hotspot = {
 };
 
 type Orientation = { yaw: number; pitch: number };
+
+const formatEntryBearing = (yaw: number) => `${(yaw * 180 / Math.PI).toFixed(1)}°`;
 
 type TargetViewCapture = {
   hotspotId: number;
@@ -1376,82 +1378,18 @@ displayPitch: hotspot.pitch,
     [getSceneById],
   );
 
-  const getDirectHotspotEntryOrientation = useCallback(
-    (targetSceneId: number, link: any | null): Orientation | null => {
-      const targetYaw = toFiniteNumber(link?.data?.targetYaw);
-      if (targetYaw === null) return null;
-
-      const targetPitch = toFiniteNumber(link?.data?.targetPitch);
-      const sceneStart = getSceneStartOrientation(targetSceneId);
-
-      return {
-        yaw: normalizeYaw(targetYaw),
-        pitch: clampPitch(targetPitch ?? sceneStart?.pitch ?? 0),
-      };
-    },
-    [getSceneStartOrientation],
-  );
-
-  const getReverseHotspotEntryOrientation = useCallback(
-    (targetSceneId: number, sourceSceneId?: number | null): Orientation | null => {
-      const sourceId = toFiniteNumber(sourceSceneId);
-      if (sourceId === null) return null;
-
-      const targetScene = getSceneById(targetSceneId);
-      if (!targetScene) return null;
-
-      const reverseHotspots = targetScene.hotspots.filter(
-        (hotspot) => getRuntimeHotspotTargetSceneId(hotspot as RuntimeHotspot) === Number(sourceId),
-      );
-      // Multiple return links are ambiguous: use the saved entry view instead.
-      const reverseHotspot = reverseHotspots.length === 1 ? reverseHotspots[0] : null;
-
-      const reverseYaw = reverseHotspot
-        ? getRuntimeHotspotYaw(reverseHotspot as RuntimeHotspot)
-        : null;
-      if (reverseYaw === null) return null;
-
-      const sceneStart = getSceneStartOrientation(targetSceneId);
-
-      // If B has a hotspot back to A, entering B from A should face forward into B,
-      // not back toward the door we came from. Therefore we use the opposite yaw.
-      return {
-        yaw: normalizeYaw(reverseYaw + Math.PI),
-        pitch: clampPitch(sceneStart?.pitch ?? 0),
-      };
-    },
-    [getSceneById, getSceneStartOrientation],
-  );
-
   const getNavigationEntryOrientation = useCallback(
-    (targetSceneId: number, link: any | null): Orientation | null => {
-      const directSavedOrientation = getDirectHotspotEntryOrientation(targetSceneId, link);
-      if (directSavedOrientation) return directSavedOrientation;
-
-      // Only hotspot navigation may use a reverse-link fallback. Map/gallery clicks should
-      // open the scene with its own start view instead of guessing from the current scene.
-      const sourceSceneId = toFiniteNumber(link?.data?.fromSceneId) ?? currentSceneRef.current?.id;
-      const reverseOrientation = link
-        ? getReverseHotspotEntryOrientation(targetSceneId, sourceSceneId)
-        : null;
-
-      if (reverseOrientation) {
-        const departure = viewerRef.current?.getPosition();
-        const sourceYaw = toFiniteNumber(link?.data?.rawYaw ?? link?.position?.yaw);
-        if (departure && sourceYaw !== null) {
-          // Preserve where the visitor is looking relative to the travel direction.
-          // A saved targetYaw above remains authoritative.
-          return {
-            yaw: normalizeYaw(reverseOrientation.yaw + normalizeYaw(departure.yaw - sourceYaw)),
-            pitch: clampPitch(departure.pitch),
-          };
-        }
-        return reverseOrientation;
-      }
-
-      return getSceneStartOrientation(targetSceneId);
+    (targetSceneId: number, link: any | null, departure?: Orientation): Orientation | null => {
+      // Gallery, map and initial navigation retain the authored start view.
+      if (!link) return getSceneStartOrientation(targetSceneId);
+      const view = departure ?? viewerRef.current?.getPosition();
+      if (!view) return getSceneStartOrientation(targetSceneId);
+      const fromId = toFiniteNumber(link.data?.fromSceneId) ?? currentSceneRef.current?.id;
+      return resolveAuraHotspotView(view, link, String(fromId), () =>
+        nodes.find(node => node.id === String(targetSceneId)),
+      );
     },
-    [getDirectHotspotEntryOrientation, getReverseHotspotEntryOrientation, getSceneStartOrientation],
+    [getSceneStartOrientation, nodes],
   );
 
   const preloadBrowserImageOnce = useCallback(
@@ -2212,21 +2150,22 @@ vtPlugin.setCurrentNode = async (
   cancelPreparationIdle = null;
 
   try {
+    if (fromLink) walk.stopInertia();
     // Reuse the existing blob request. The viewer then decodes the destination
     // and starts its native transition only once the texture is available.
     await preloadScenePanoramaOnce(targetSceneId, "high", true);
     if (disposed) return false;
     departure = viewer.getPosition();
     entryZoom = viewer.getZoomLevel();
-    // Without calibration, avoid the plugin's default of looking down at the floor marker.
-    const entry = options?.rotateTo ?? getNavigationEntryOrientation(targetScene.id, fromLink ?? null)
+    // Use the same camera sample for the target bearing and the animation.
+    const entry = options?.rotateTo ?? getNavigationEntryOrientation(targetScene.id, fromLink ?? null, departure)
       ?? (fromLink ? departure : null);
     const reducedMotion = prefersReducedTourMotion();
     const sourceYaw = toFiniteNumber(fromLink?.data?.rawYaw ?? fromLink?.position?.yaw);
     const sourcePitch = toFiniteNumber(fromLink?.data?.rawPitch ?? fromLink?.position?.pitch);
-    // Only a real link provides a travel direction. Gallery/map jumps keep their native fade.
-    if (!reducedMotion && sourceScene && sourceYaw !== null && sourcePitch !== null) {
-      walk.prepare(sourceYaw, sourcePitch, departure, Number(sourceScene.id), targetScene.hotspots);
+    // Reduced motion still follows the visitor's gaze, without the spatial walk.
+    if (fromLink && !options?.rotateTo && sourceScene && sourceYaw !== null && sourcePitch !== null) {
+      walk.prepare(sourceYaw, sourcePitch, departure, Number(sourceScene.id), targetScene.hotspots, !reducedMotion);
     }
     // Keep dragging available; navigationBusy still prevents duplicate jumps.
     host.setAttribute("aria-busy", "true");
@@ -4417,7 +4356,7 @@ if (!confirmed) return;
       toast({
         title: "Kalibrimi i drejtimit aktiv",
         description:
-          "Rrotullo skenën destinacion në drejtimin ku duhet të shikojë vizitori pas kalimit, pastaj ruaje.",
+          "Vendos në qendër drejtimin përpara në skenën e re. Vizitori ruan këndin e vet lart ose poshtë.",
       });
     },
     [scenes, toast, getLiveViewerPosition],
@@ -4502,7 +4441,7 @@ if (!confirmed) return;
 
       toast({
         title: "Drejtimi i hyrjes u ruajt",
-        description: `Kalimi nga “${targetViewCapture.sourceTitle}” në “${targetViewCapture.targetTitle}” tani hapet pikërisht në drejtimin e kalibruar.`,
+        description: `U ruajt drejtimi përpara nga “${targetViewCapture.sourceTitle}” në “${targetViewCapture.targetTitle}”.`,
       });
 
       const sourceSceneId = targetViewCapture.sourceSceneId;
@@ -5906,33 +5845,31 @@ if (!confirmed) return;
                         Kalibrimi i drejtimit të hyrjes
                       </h3>
                       <p className="text-muted-foreground mt-1">
-                        Po rregullon hyrjen nga “{targetViewCapture.sourceTitle}” në
-                        “{targetViewCapture.targetTitle}”. Rrotullo këtë skenë në
-                        drejtimin ku duhet të shikojë klienti menjëherë pas kalimit,
-                        pastaj ruaje.
+                        Nga “{targetViewCapture.sourceTitle}” në “{targetViewCapture.targetTitle}”,
+                        vendos në qendër atë që do të shihje duke ecur drejt përpara.
+                        Nëse vizitori shikon lart, poshtë ose anash, ai e ruan atë kënd gjatë kalimit.
                       </p>
                     </div>
 
                     <div className="grid grid-cols-1 md:grid-cols-2 gap-3 rounded-xl border border-primary/20 bg-background/40 p-3 text-xs">
                       <div>
-                        <span className="text-muted-foreground">Këndi aktual</span>
+                        <span className="text-muted-foreground">Drejtimi horizontal aktual</span>
                         <div className="font-mono text-foreground mt-1">
                           {cameraCenter
-                            ? `${cameraCenter.yaw.toFixed(4)} / ${cameraCenter.pitch.toFixed(4)}`
+                            ? formatEntryBearing(cameraCenter.yaw)
                             : "Duke lexuar..."}
                         </div>
                       </div>
                       <div>
                         <span className="text-muted-foreground">
                           {targetViewCapture.suggestionSource === "saved"
-                            ? "Këndi i ruajtur më parë"
+                            ? "Drejtimi horizontal i ruajtur"
                             : targetViewCapture.suggestionSource === "reverse_link"
                               ? "Sugjerim nga lidhja e kundërt"
                               : "Pikënisje nga skena"}
                         </span>
                         <div className="font-mono text-foreground mt-1">
-                          {targetViewCapture.suggestedOrientation.yaw.toFixed(4)} /{" "}
-                          {targetViewCapture.suggestedOrientation.pitch.toFixed(4)}
+                          {formatEntryBearing(targetViewCapture.suggestedOrientation.yaw)}
                         </div>
                         <div className="text-[11px] text-muted-foreground mt-1">
                           {targetViewCapture.suggestionSource === "saved"
@@ -5975,7 +5912,7 @@ if (!confirmed) return;
                       <button
                         type="button"
                         onClick={handleSaveTargetViewCapture}
-                        disabled={isSavingTargetView}
+                        disabled={isSavingTargetView || editorReadySceneId !== selectedScene.id}
                         className="px-4 py-2 rounded-xl bg-primary text-black font-semibold inline-flex items-center gap-2 disabled:opacity-50 disabled:cursor-not-allowed"
                       >
                         <LocateFixed size={16} />
@@ -6016,7 +5953,7 @@ if (!confirmed) return;
 
                   <div className="absolute top-3 left-3 px-3 py-1.5 rounded-xl bg-black/50 text-xs text-white/90 pointer-events-none backdrop-blur-md">
                     {targetViewCapture
-                      ? "Kalibrim aktiv: drejtimi në qendër të pamjes do të ruhet si hyrja në këtë skenë"
+                      ? "Drejtimi përpara"
                       : isEditingHotspotPlacement
                         ? "Rrotullo panoramën dhe përdor “Vendose në Qendër” për pozicionin e ri"
                       : isPlacementMode
@@ -6027,10 +5964,11 @@ if (!confirmed) return;
                   </div>
 
                   <div className="absolute top-3 right-3 px-3 py-1.5 rounded-xl bg-black/50 text-xs text-white/90 backdrop-blur-md">
-                    Qendra aktuale:{" "}
-                    {cameraCenter
-                      ? `${cameraCenter.yaw.toFixed(3)} / ${cameraCenter.pitch.toFixed(3)}`
-                      : "Duke lexuar..."}
+                    {targetViewCapture
+                      ? cameraCenter ? formatEntryBearing(cameraCenter.yaw) : "…"
+                      : <>Qendra aktuale:{" "}{cameraCenter
+                          ? `${cameraCenter.yaw.toFixed(3)} / ${cameraCenter.pitch.toFixed(3)}`
+                          : "Duke lexuar..."}</>}
                   </div>
                 </div>
 
@@ -6272,8 +6210,7 @@ if (!confirmed) return;
                               <div className="text-[11px] mt-1">
                                 {hotspot.target_yaw != null && hotspot.target_pitch != null ? (
                                   <span className="text-emerald-400">
-                                    Drejtimi i hyrjes: {hotspot.target_yaw.toFixed(3)} /{" "}
-                                    {hotspot.target_pitch.toFixed(3)}
+                                    Drejtimi i hyrjes {formatEntryBearing(hotspot.target_yaw)}
                                   </span>
                                 ) : (
                                   <span className="text-amber-300">
