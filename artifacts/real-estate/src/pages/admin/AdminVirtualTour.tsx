@@ -1,3 +1,6 @@
+import { AuraFloorEditor } from "@/components/admin/AuraFloorEditor";
+import { readTourOwner } from "@/lib/auraPlanStore";
+import { AuraTourTools } from "@/components/AuraTourTools";
 import { TourQualityChecks } from "@/components/admin/TourQualityChecks";
 import { entryReference, returnPlacement, type TourFinding } from "@/lib/auraTourChecks";
 import { getAuraDeviceProfile, hasAuraFramePressure } from "@/lib/auraPerformance";
@@ -12,12 +15,10 @@ import {
   Plus,
   Trash2,
   Edit,
-  Map as MapIcon,
   Crosshair,
   Star,
   Link2,
   Image as ImageIcon,
-  Move,
   Check,
   X,
   LocateFixed,
@@ -123,6 +124,8 @@ type PendingEditorOrientation = {
 };
 
 type Project = {
+  floorPlan?: unknown;
+  legacyPlan?: boolean;
   id: string;
   title: string;
   client_token?: string | null;
@@ -413,6 +416,8 @@ interface AdminTourPreviewProps {
   defaultSceneId?: number | null;
   onClose?: () => void;
   
+  floorPlan?: unknown;
+  shareUrl?: string;
   showAura360Branding?: boolean;
   embedded?: boolean;
 }
@@ -1204,6 +1209,8 @@ function AdminTourPreview({
   scenes,
   defaultSceneId,
   onClose,
+  floorPlan,
+  shareUrl,
   showAura360Branding = true,
   embedded = false,
 }: AdminTourPreviewProps) {
@@ -1233,7 +1240,6 @@ const neighborhoodWarmupCleanupRef = useRef<(() => void) | null>(
 );
 
   const [currentSceneId, setCurrentSceneId] = useState<number | null>(null);
-  const [showMap, setShowMap] = useState(false);
   const [isFullscreen, setIsFullscreen] = useState(false);
   const [isInitialLoading, setIsInitialLoading] = useState(true);
   const [isViewerVisible, setIsViewerVisible] = useState(false);
@@ -1338,11 +1344,6 @@ displayPitch: hotspot.pitch,
       };
     });
   }, [sortedScenes, scenesById]);
-
-  const hasMap = useMemo(
-    () => sortedScenes.some((scene) => scene.positionX != null && scene.positionY != null),
-    [sortedScenes],
-  );
 
   const resolvedStartScene = useMemo(() => {
     return (
@@ -1746,7 +1747,7 @@ const warmSceneNeighborhood = useCallback(
   const toggleFullscreen = useCallback(async () => {
     try {
       if (!document.fullscreenElement) {
-        await (embedded ? shellRef.current : containerRef.current)?.requestFullscreen();
+        await shellRef.current?.requestFullscreen();
       } else {
         await document.exitFullscreen();
       }
@@ -2666,68 +2667,17 @@ ${AURA360_HOTSPOT_STYLES}
 )}
 		
 
-        <div className="absolute bottom-24 right-6 z-40 hidden lg:flex flex-col gap-3">
-          {hasMap && (
-            <button
-              onClick={() => setShowMap((value) => !value)}
-              className={`w-12 h-12 rounded-full flex items-center justify-center transition-colors md:backdrop-blur-md border border-white/10 shadow-lg ${
-                showMap ? "bg-primary text-black" : "bg-black/55 text-white hover:bg-black/75"
-              }`}
-              title="Plani i katit"
-              type="button"
-            >
-              <MapIcon size={20} />
-            </button>
-          )}
-
-          {canUseFullscreen && isDesktop && (
-            <button
-              onClick={toggleFullscreen}
-              className="w-12 h-12 rounded-full bg-black/55 text-white hover:bg-black/75 flex items-center justify-center transition-colors md:backdrop-blur-md border border-white/10 shadow-lg"
-              title={isFullscreen ? "Dil nga fullscreen" : "Hap fullscreen"}
-              type="button"
-            >
-              {isFullscreen ? <Minimize size={20} /> : <Maximize size={20} />}
-            </button>
-          )}
-        </div>
-
-        {hasMap && (
-          <div
-            className={`absolute bottom-24 right-20 z-40 w-64 h-48 bg-black/80 md:backdrop-blur-xl border border-white/10 rounded-2xl p-4 transition-all duration-300 transform origin-bottom-right ${
-              showMap ? "scale-100 opacity-100" : "scale-90 opacity-0 pointer-events-none"
-            }`}
-          >
-            <div
-              className="w-full h-full relative border border-white/5 rounded-xl overflow-hidden bg-white/5"
-              style={{
-                backgroundImage:
-                  "radial-gradient(rgba(255,255,255,0.1) 1px, transparent 1px)",
-                backgroundSize: "10px 10px",
-              }}
-            >
-              {sortedScenes
-                .filter((scene) => scene.positionX != null && scene.positionY != null)
-                .map((scene) => (
-                  <button
-                    key={scene.id}
-                    onMouseEnter={() => handleSceneIntent(scene.id)}
-                    onFocus={() => handleSceneIntent(scene.id)}
-                    onTouchStart={() => handleSceneIntent(scene.id)}
-                    onPointerDown={() => handleSceneIntent(scene.id)}
-                    onClick={() => void handleSceneChange(scene.id)}
-                    className={`absolute w-4 h-4 -ml-2 -mt-2 rounded-full border-2 transition-all ${
-                      currentSceneId === scene.id
-                        ? "bg-primary border-white scale-125 z-10"
-                        : "bg-white border-transparent hover:scale-110"
-                    }`}
-                    style={{ left: `${scene.positionX}%`, top: `${scene.positionY}%` }}
-                    title={scene.title}
-                    type="button"
-                  />
-                ))}
-            </div>
-          </div>
+        {isViewerVisible && currentSceneId !== null && !loadError && (
+          <AuraTourTools scenes={sortedScenes} data={floorPlan} active={currentSceneId}
+            viewer={viewerRef.current} busy={isNavigatingRef} baseUrl={shareUrl} go={handleSceneChange}>
+            {canUseFullscreen && isDesktop && (
+              <button onClick={toggleFullscreen} className="aura-tool" type="button"
+                title={isFullscreen ? "Dil nga fullscreen" : "Hap fullscreen"}
+                aria-label={isFullscreen ? "Dil nga fullscreen" : "Hap fullscreen"}>
+                {isFullscreen ? <Minimize size={19} /> : <Maximize size={19} />}
+              </button>
+            )}
+          </AuraTourTools>
         )}
 
 <div className="absolute bottom-0 left-0 right-0 h-24 bg-gradient-to-t from-black/95 via-black/65 to-transparent flex items-end justify-center pb-4 px-4 opacity-100 md:opacity-0 md:group-hover:opacity-100 transition-opacity duration-300">
@@ -2992,6 +2942,9 @@ export default function AdminVirtualTour() {
     : permissions.canManagePropertyVirtualTours;
 
   const [project, setProject] = useState<Project | null>(null);
+  const handlePlanSaved = useCallback((floorPlan: unknown) => {
+    setProject(prev => prev && String(prev.id) === String(recordId) ? { ...prev, floorPlan } : prev);
+  }, [recordId]);
   const [scenes, setScenes] = useState<Scene[]>([]);
   const [isLoading, setIsLoading] = useState(true);
 
@@ -3320,21 +3273,8 @@ export default function AdminVirtualTour() {
 
     const currentSelectedSceneId = selectedSceneIdRef.current;
 
-const { data: rawRecordData, error: recordError } = isClientTourEditor
-  ? await supabase
-      .from("virtual_tours")
-      .select(
-        "id, title, status, client_token, expires_at, activated_at, paused_at, show_aura360_branding",
-      )
-      .eq("id", recordId)
-      .single()
-  : await supabase
-      .from("properties")
-      .select(
-        "id, title, virtual_tour_status, virtual_tour_published_at, show_aura360_branding",
-      )
-      .eq("id", recordId)
-      .single();
+    const { data: rawRecordData, error: recordError, legacy } =
+      await readTourOwner(isClientTourEditor, recordId, true);
 
     if (recordError || !rawRecordData) {
       toast({
@@ -3440,7 +3380,7 @@ const { data: rawRecordData, error: recordError } = isClientTourEditor
       };
     });
 
-    setProject(projectData);
+    setProject({ ...projectData, floorPlan: rawRecordData.aura_floor_plan, legacyPlan: legacy });
     setScenes(normalizedScenes);
 
     if (normalizedScenes.length === 0) {
@@ -4752,24 +4692,6 @@ if (!confirmed) return;
         description: error.message || "Fshirja dështoi.",
         variant: "destructive",
       });
-    }
-  };
-
-  const handleUpdateScenePosition = async (sceneId: number, x: number, y: number) => {
-    try {
-      const { error } = await supabase
-        .from("virtual_tour_scenes")
-        .update({
-          position_x: x,
-          position_y: y,
-          updated_at: new Date().toISOString(),
-        })
-        .eq("id", sceneId);
-
-      if (error) throw error;
-      await refreshTour();
-    } catch (error) {
-      console.error(error);
     }
   };
 
@@ -6282,6 +6204,8 @@ if (!confirmed) return;
                   <AdminTourPreview
                     embedded
                     scenes={previewScenes}
+                    floorPlan={project?.floorPlan}
+                    shareUrl={isClientTourEditor && !project?.client_token ? undefined : publicTourUrl}
                     showAura360Branding={project?.show_aura360_branding ?? true}
                   />
                 ) : <div className="w-full h-full bg-black" aria-label="Preview i turit" />}
@@ -6321,114 +6245,11 @@ if (!confirmed) return;
           )}
         </div>
 
-        <div className="glass-panel p-6 rounded-2xl">
-          <div className="flex items-center justify-between mb-6 border-b border-border pb-4">
-            <div>
-              <h2 className="font-display text-xl text-primary font-bold">
-                4. Plani i Katit (Opsionale)
-              </h2>
-              <p className="text-sm text-muted-foreground mt-1">
-                Zvarrit pikat për të vendosur skenat në hartë.
-              </p>
-            </div>
-          </div>
-
-          <div className="flex flex-col md:flex-row gap-8">
-            <div
-              className="flex-1 max-w-[700px] aspect-[4/3] bg-muted/40 border-2 border-border rounded-2xl relative overflow-hidden"
-              style={{
-                backgroundImage:
-                  "radial-gradient(rgba(255,255,255,0.12) 1px, transparent 1px)",
-                backgroundSize: "20px 20px",
-              }}
-            >
-              <div className="absolute inset-0 flex items-center justify-center text-muted-foreground/20 pointer-events-none select-none">
-                <MapIcon size={70} />
-              </div>
-
-              {scenes.map((scene) => {
-                const x = scene.position_x ?? 50;
-                const y = scene.position_y ?? 50;
-                const isSet = scene.position_x != null && scene.position_y != null;
-
-                return (
-                  <div
-                    key={String(scene.id)}
-                    draggable
-                    title={scene.title}
-                    className={`absolute w-7 h-7 -ml-3.5 -mt-3.5 rounded-full flex items-center justify-center text-[10px] font-bold cursor-move shadow-lg z-10 ${
-                      isSet
-                        ? "bg-primary text-black"
-                        : "bg-white/50 text-black border-2 border-dashed border-white"
-                    }`}
-                    style={{ left: `${x}%`, top: `${y}%` }}
-                    onDragEnd={(e) => {
-                      const rect = (
-                        e.currentTarget.parentElement as HTMLElement
-                      )?.getBoundingClientRect();
-                      if (!rect) return;
-
-                      const nx = Math.max(
-                        0,
-                        Math.min(100, ((e.clientX - rect.left) / rect.width) * 100),
-                      );
-                      const ny = Math.max(
-                        0,
-                        Math.min(100, ((e.clientY - rect.top) / rect.height) * 100),
-                      );
-
-                      handleUpdateScenePosition(scene.id, nx, ny);
-                    }}
-                  >
-                    {scene.sort_order + 1}
-                  </div>
-                );
-              })}
-            </div>
-
-            <div className="w-full md:w-72 rounded-2xl border border-border bg-white/5 p-4">
-              <h3 className="text-foreground font-medium mb-4">Skenat</h3>
-              <div className="space-y-3">
-                {scenes
-                  .slice()
-                  .sort((a, b) => a.sort_order - b.sort_order)
-                  .map((scene) => (
-                    <div
-                      key={String(scene.id)}
-                      className="flex items-center gap-3 rounded-xl bg-muted/40 p-2.5 border border-border"
-                    >
-                      
-					  
-					  <div className="w-8 h-8 rounded-lg overflow-hidden bg-black shrink-0">
-  <img
-    src={getSceneThumbnailUrl(scene)}
-    alt={scene.title}
-    loading="lazy"
-    decoding="async"
-    onError={handleSceneThumbnailError}
-    className="w-full h-full object-cover"
-  />
-</div>
-					  
-					  
-					  
-                      <div className="flex-1 min-w-0">
-                        <p className="text-sm text-foreground truncate">
-                          {scene.title}
-                        </p>
-                        <p className="text-[11px] text-muted-foreground flex items-center gap-1">
-                          <Move size={11} />{" "}
-                          {scene.position_x != null && scene.position_y != null
-                            ? "Pozicionuar"
-                            : "Pa pozicion"}
-                        </p>
-                      </div>
-                    </div>
-                  ))}
-              </div>
-            </div>
-          </div>
-        </div>
+        {project && (
+          <AuraFloorEditor key={ownerColumn + ":" + recordId} scenes={previewScenes}
+            owner={recordId} client={isClientTourEditor} data={project.floorPlan} legacy={project.legacyPlan}
+            onSaved={handlePlanSaved} />
+        )}
       </main>
 
       <BulkSceneImportDialog

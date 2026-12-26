@@ -1,18 +1,19 @@
 import { useEffect, useState } from "react";
 import { useParams } from "wouter";
-import { supabase } from "@/lib/supabase";
+import { readClientTour } from "@/lib/auraPlanStore";
 import { VirtualTour360 } from "@/components/VirtualTour360";
 
 type PublicTourResponse = {
   available: boolean;
   reason?: string;
-tour?: {
-  id: string;
-  title: string;
-  expiresAt: string | null;
-  showAura360Branding: boolean;
-};
+  tour?: {
+    id: string;
+    title: string;
+    expiresAt: string | null;
+    showAura360Branding: boolean;
+  };
   scenes?: any[];
+  floorPlan?: unknown;
 };
 
 export default function PublicClientVirtualTour() {
@@ -21,6 +22,7 @@ export default function PublicClientVirtualTour() {
   const [isLoading, setIsLoading] = useState(true);
 
   useEffect(() => {
+    let cancelled = false;
     const loadTour = async () => {
       if (!token) {
         setData({ available: false, reason: "not_found" });
@@ -30,9 +32,8 @@ export default function PublicClientVirtualTour() {
 
       setIsLoading(true);
 
-      const { data, error } = await supabase.rpc("get_client_virtual_tour", {
-        p_token: token,
-      });
+      const { data, error } = await readClientTour(token);
+      if (cancelled) return;
 
       if (error || !data) {
         setData({ available: false, reason: "not_found" });
@@ -43,7 +44,8 @@ export default function PublicClientVirtualTour() {
       setIsLoading(false);
     };
 
-    loadTour();
+    void loadTour();
+    return () => { cancelled = true; };
   }, [token]);
 
   if (isLoading) {
@@ -74,6 +76,8 @@ export default function PublicClientVirtualTour() {
   return (
 <VirtualTour360
   scenes={data.scenes}
+  floorPlan={data.floorPlan}
+  shareUrl={token ? "/client-tour/" + encodeURIComponent(token) : undefined}
   defaultSceneId={defaultScene?.id ?? data.scenes[0]?.id}
   showAura360Branding={
     data.tour?.showAura360Branding ?? true

@@ -1,0 +1,260 @@
+import { lazy, Suspense, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
+import type { Viewer } from "@photo-sphere-viewer/core";
+import {
+  Check,
+  ChevronDown,
+  Copy,
+  Expand,
+  Layers,
+  Map as MapIcon,
+  MapPin,
+  Share2,
+  Shrink,
+  X,
+} from "lucide-react";
+import { initialPlan, readPlan, shareAddress, type MapScene } from "@/lib/auraPlan";
+import "./auraTourTools.css";
+
+// Only download the interactive board when the visitor asks for it.
+const Board = lazy(() =>
+  import("./AuraFloorBoard").catch(() => ({
+    default: () => (
+      <div role="status">Plani nuk u ngarkua. Mund të përdorësh listën e skenave më poshtë.</div>
+    ),
+  })),
+);
+
+type Props = {
+  scenes: MapScene[];
+  data?: unknown;
+  active: number;
+  viewer: Viewer | null;
+  busy: { current: boolean };
+  baseUrl?: string;
+  go: (id: number) => Promise<void>;
+  children?: ReactNode;
+};
+
+export function AuraTourTools({ scenes, data, active, viewer, busy, baseUrl, go, children }: Props) {
+  const plan = useMemo(() => readPlan(data, scenes) ?? initialPlan(scenes), [data, scenes]);
+  const levels = useMemo(() => {
+    const placed = new Set(Object.values(plan.pins).map(pin => pin.floor));
+    return plan.floors.filter(f => placed.has(f.id));
+  }, [plan]);
+  const current = plan.pins[active]?.floor;
+  const [panel, setPanel] = useState<"map" | "share" | null>(null);
+  const [large, setLarge] = useState(false);
+  const [level, setLevel] = useState<string>();
+  const floor = levels.find(f => f.id === level) ?? levels.find(f => f.id === current) ?? levels[0];
+  const [link, setLink] = useState("");
+  const [notice, setNotice] = useState("");
+  const trigger = useRef<HTMLButtonElement | null>(null);
+  const input = useRef<HTMLInputElement>(null);
+  const copyId = useRef(0);
+
+  useEffect(() => {
+    setLevel(current);
+    setLarge(false);
+    setPanel(old => (old === "share" ? null : old));
+  }, [current, active]);
+
+  const close = () => {
+    setPanel(null);
+    setLarge(false);
+    copyId.current++;
+    trigger.current?.focus({ preventScroll: true });
+  };
+  useEffect(() => {
+    if (!panel) return;
+    const key = (e: KeyboardEvent) => {
+      if (e.key !== "Escape") return;
+      e.stopImmediatePropagation();
+      e.preventDefault();
+      close();
+    };
+    window.addEventListener("keydown", key, true);
+    return () => window.removeEventListener("keydown", key, true);
+  }, [panel]);
+
+  const copy = async (url: string) => {
+    const id = ++copyId.current;
+    setNotice("");
+    try {
+      await navigator.clipboard.writeText(url);
+      if (id === copyId.current) setNotice("Linku u kopjua");
+    } catch {
+      if (id !== copyId.current) return;
+      setNotice("Zgjidhe dhe kopjoje linkun më poshtë");
+      requestAnimationFrame(() => {
+        if (id === copyId.current) input.current?.select();
+      });
+    }
+  };
+  const share = (button: HTMLButtonElement) => {
+    if (panel === "share") {
+      close();
+      return;
+    }
+    trigger.current = button;
+    setPanel("share");
+    setLarge(false);
+    setLink("");
+    if (!viewer || !baseUrl || !viewer.state.ready || busy.current) {
+      setNotice("Prit të përfundojë kalimi dhe provo përsëri.");
+      return;
+    }
+    try {
+      const position = viewer.getPosition();
+      const url = shareAddress(baseUrl, { scene: active, ...position, zoom: viewer.getZoomLevel() });
+      setLink(url);
+      void copy(url);
+    } catch {
+      setNotice("Linku publik i turit mungon.");
+    }
+  };
+  const navigate = (id: number) => {
+    if (busy.current) return;
+    setLarge(false);
+    if (id !== active) void go(id);
+  };
+  const shown = panel === "map" && floor;
+  return (
+    <div className="aura-tools" onPointerDown={e => e.stopPropagation()} onClick={e => e.stopPropagation()}>
+      <div className="aura-tool-rail">
+        {!!levels.length && (
+          <button
+            type="button"
+            className="aura-tool"
+            aria-label="Plani i katit"
+            aria-expanded={!!shown}
+            title="Plani i katit"
+            onClick={e => {
+              if (shown) {
+                close();
+                return;
+              }
+              trigger.current = e.currentTarget;
+              setLevel(current);
+              setPanel("map");
+              setLarge(false);
+            }}
+          >
+            <MapIcon size={19} />
+          </button>
+        )}
+        {baseUrl && (
+          <button
+            type="button"
+            className="aura-tool"
+            title="Ndaje këtë pamje"
+            aria-label="Ndaje këtë pamje"
+            aria-expanded={panel === "share"}
+            onClick={e => share(e.currentTarget)}
+          >
+            <Share2 size={18} />
+          </button>
+        )}
+        {children}
+      </div>
+      {shown && (
+        <section
+          aria-label="Planimetria interaktive"
+          className={"aura-pop aura-plan-pop" + (large ? " expanded" : "")}
+        >
+          <header>
+            <Layers size={17} />
+            <label className="aura-select">
+              <select aria-label="Zgjidh katin" value={floor.id} onChange={e => setLevel(e.target.value)}>
+                {levels.map(f => (
+                  <option key={f.id} value={f.id}>
+                    {f.name}
+                  </option>
+                ))}
+              </select>
+              {levels.length > 1 && <ChevronDown size={15} />}
+            </label>
+            <button
+              type="button"
+              className="aura-action"
+              aria-label={large ? "Zvogëlo planin" : "Zmadho planin"}
+              onClick={() => setLarge(!large)}
+            >
+              {large ? <Shrink size={16} /> : <Expand size={16} />}
+            </button>
+            <button type="button" className="aura-action" aria-label="Mbyll planin" onClick={close}>
+              <X size={18} />
+            </button>
+          </header>
+          <div className="aura-board-wrap">
+            <Suspense fallback={<span role="status">Po hapet plani…</span>}>
+              <Board
+                expanded={large}
+                plan={plan}
+                floor={floor}
+                scenes={scenes}
+                active={active}
+                viewer={viewer}
+                onSelect={navigate}
+              />
+            </Suspense>
+          </div>
+          <footer>
+            <MapPin size={16} />
+            <label className="aura-select">
+              <select
+                aria-label="Shko te skena"
+                value={current === floor.id ? active : ""}
+                onChange={e => {
+                  if (e.target.value) navigate(Number(e.target.value));
+                }}
+              >
+                <option disabled value="">
+                  Zgjidh një skenë
+                </option>
+                {scenes.map((s, i) =>
+                  plan.pins[s.id]?.floor === floor.id ? (
+                    <option key={s.id} value={s.id}>
+                      {i + 1} · {s.title}
+                    </option>
+                  ) : null,
+                )}
+              </select>
+              <ChevronDown size={15} />
+            </label>
+          </footer>
+        </section>
+      )}
+      {panel === "share" && (
+        <section aria-label="Ndaje këtë pamje" className="aura-pop aura-share-pop">
+          <header>
+            <Share2 size={17} />
+            <strong>Ndaje këtë pamje</strong>
+            <button type="button" className="aura-action" aria-label="Mbyll linkun" onClick={close}>
+              <X size={18} />
+            </button>
+          </header>
+          <div role="status" className="aura-copy-note">
+            {notice === "Linku u kopjua" && <Check size={16} />}
+            {notice || "Duke kopjuar…"}
+          </div>
+          {link && (
+            <div className="aura-copy-row">
+              <input
+                ref={input}
+                type="text"
+                readOnly
+                aria-label="Linku i pamjes"
+                value={link}
+                onFocus={e => e.target.select()}
+                onClick={e => e.currentTarget.select()}
+              />
+              <button type="button" aria-label="Kopjo linkun e pamjes" onClick={() => void copy(link)}>
+                <Copy size={16} />
+              </button>
+            </div>
+          )}
+        </section>
+      )}
+    </div>
+  );
+}

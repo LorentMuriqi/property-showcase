@@ -1,0 +1,178 @@
+.aura-editor {
+  padding: clamp(14px, 3vw, 24px);
+  container-type: inline-size;
+  min-width: 0;
+  font-size: 14px;
+  line-height: 1.4;
+}
+.aura-editor .ap-head,
+.ap-tools,
+.ap-save,
+.ap-bearing {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+.aura-editor .ap-head {
+  justify-content: space-between;
+  gap: 14px;
+}
+.aura-editor p {
+  font-size: 13px;
+  line-height: 1.5;
+  margin-top: 5px;
+}
+.aura-editor .ap-content {
+  margin: 18px 0 0;
+  min-width: 0;
+  border: 0;
+  padding: 18px 0 0;
+  display: grid;
+  gap: 16px;
+  border-top: 1px solid #89898942;
+}
+.aura-editor .ap-tools {
+  align-items: flex-end;
+}
+.aura-editor .ap-fields,
+.aura-editor .ap-layout {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(0, 2fr);
+  gap: 16px;
+}
+.aura-editor .ap-layout {
+  grid-template-columns: minmax(0, 1fr) minmax(246px, 32%);
+  gap: 20px;
+}
+.aura-editor .ap-board-wrap {
+  min-width: 0;
+  align-self: start;
+}
+.aura-editor .ap-board {
+  height: clamp(265px, 45cqw, 520px);
+  min-width: 0;
+}
+.aura-editor .ap-options {
+  padding: 15px;
+  border-radius: 15px;
+  border: 1px solid #80808042;
+  align-self: start;
+  min-width: 0;
+  background: #88888808;
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 11px;
+}
+.aura-editor .ap-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 7px;
+  cursor: pointer;
+  border: 1px solid #81818160;
+  border-radius: 10px;
+  font-size: 13px;
+  padding: 9px 12px;
+  min-height: 41px;
+  font-weight: 550;
+  color: inherit;
+  background: transparent;
+}
+.aura-editor .ap-square {
+  padding: 9px;
+  min-width: 40px;
+}
+.aura-editor .ap-btn.ap-gold {
+  background: #e8bb51;
+  color: #18140d;
+  border-color: #dfb247;
+}
+.aura-editor .ap-btn:disabled {
+  opacity: 0.45;
+  cursor: default;
+}
+.aura-editor .ap-btn:enabled:hover {
+  border-color: #c8941b;
+  box-shadow: 0 0 0 1px #d7ac4355;
+}
+.aura-editor .ap-grow {
+  flex: 1;
+  min-width: 65px;
+}
+.aura-editor label {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  min-width: 0;
+  font-size: 13px;
+  font-weight: 550;
+}
+.aura-editor :is(select, input:not([type="range"])) {
+  display: block;
+  font-size: 14px;
+  font-weight: 400;
+  border: 1px solid #85858563;
+  background: #85858508;
+  color: inherit;
+  width: 100%;
+  min-width: 0;
+  padding: 9px 10px;
+  height: 41px;
+  border-radius: 10px;
+  text-overflow: ellipsis;
+}
+.aura-editor input[type="range"] {
+  width: 100%;
+  accent-color: #d2a030;
+  min-height: 22px;
+}
+.aura-editor option {
+  color: #171b1e;
+  background: white;
+}
+.aura-editor .ap-bearing {
+  margin-top: 5px;
+  font-weight: 600;
+  font-size: 13px;
+}
+.aura-editor .ap-bearing b {
+  margin-left: auto;
+  font-size: 14px;
+  font-variant-numeric: tabular-nums;
+}
+.aura-editor .ap-save {
+  justify-content: flex-end;
+  border-top: 1px solid #8888883b;
+  padding-top: 14px;
+}
+.aura-editor .ap-notice {
+  padding: 10px 12px;
+  background: #dcac3617;
+  border-radius: 10px;
+  margin-top: 14px;
+}
+@container (max-width:700px) {
+  .aura-editor .ap-layout,
+  .aura-editor .ap-fields {
+    grid-template-columns: minmax(0, 1fr);
+    gap: 12px;
+  }
+  .aura-editor .ap-content > .ap-tools > .ap-grow {
+    flex-basis: 100%;
+  }
+  .aura-editor .ap-save .ap-btn {
+    flex: 1 0 auto;
+  }
+  .aura-editor :is(select, input:not([type="range"])) {
+    font-size: 16px;
+  }
+}
+.aura-editor .ap-pending {
+  display: grid;
+  place-items: center;
+  color: #ddd;
+  background: #171b1e;
+  height: 100%;
+  border-radius: 12px;
+}

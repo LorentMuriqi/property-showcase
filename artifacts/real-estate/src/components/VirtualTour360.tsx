@@ -1,3 +1,5 @@
+import { readSharedView } from "@/lib/auraPlan";
+import { AuraTourTools } from "@/components/AuraTourTools";
 import { getAuraDeviceProfile, hasAuraFramePressure } from "@/lib/auraPerformance";
 import { AuraTilesAdapter as EquirectangularAdapter, preloadAuraPanorama, hasAuraPanoramaCache, resolveAuraHotspotView } from "@/lib/auraTileAssets";
 import { installAuraWalkTransition } from "@/lib/auraWalkTransition";
@@ -14,7 +16,7 @@ import {
 import { VirtualTourPlugin } from "@photo-sphere-viewer/virtual-tour-plugin";
 import "@photo-sphere-viewer/core/index.css";
 import "@photo-sphere-viewer/virtual-tour-plugin/index.css";
-import { Maximize, Minimize, Map as MapIcon, X } from "lucide-react";
+import { Maximize, Minimize, X } from "lucide-react";
 
 interface VirtualTour360Props {
   scenes: Array<{
@@ -47,6 +49,8 @@ interface VirtualTour360Props {
   defaultSceneId?: number | null;
   onClose?: () => void;
   
+  floorPlan?: unknown;
+  shareUrl?: string;
   showAura360Branding?: boolean;
 }
 
@@ -677,8 +681,11 @@ export function VirtualTour360({
   scenes,
   defaultSceneId,
   onClose,
+  floorPlan,
+  shareUrl,
   showAura360Branding = true,
 }: VirtualTour360Props) {
+  const shellRef = useRef<HTMLDivElement>(null);
   const containerRef = useRef<HTMLDivElement>(null);
   const viewerRef = useRef<Viewer | null>(null);
   const currentSceneRef = useRef<SceneType | null>(null);
@@ -704,7 +711,6 @@ const neighborhoodWarmupCleanupRef = useRef<(() => void) | null>(
 );
 
   const [currentSceneId, setCurrentSceneId] = useState<number | null>(null);
-  const [showMap, setShowMap] = useState(false);
   const [isFullscreen, setIsFullscreen] = useState(false);
   const [isInitialLoading, setIsInitialLoading] = useState(true);
   const [isViewerVisible, setIsViewerVisible] = useState(false);
@@ -810,19 +816,27 @@ displayPitch: hotspot.pitch,
     });
   }, [sortedScenes, scenesById]);
 
-  const hasMap = useMemo(
-    () => sortedScenes.some((scene) => scene.positionX != null && scene.positionY != null),
-    [sortedScenes],
-  );
+  // A shared view may only select a scene already authorized for this tour.
+  const [viewHash, setViewHash] = useState(() => typeof window === "undefined" ? "" : window.location.hash);
+  useEffect(() => {
+    const read = () => setViewHash(window.location.hash);
+    window.addEventListener("hashchange", read);
+    return () => window.removeEventListener("hashchange", read);
+  }, []);
+  const sharedView = useMemo(() => {
+    const entry = readSharedView(viewHash);
+    return entry && scenesById.has(entry.scene) ? entry : null;
+  }, [viewHash, scenesById]);
 
   const resolvedStartScene = useMemo(() => {
+    if (sharedView) return scenesById.get(sharedView.scene)!;
     return (
       sortedScenes.find((scene) => Number(scene.id) === Number(defaultSceneId)) ||
       sortedScenes.find((scene) => scene.isDefault) ||
       sortedScenes[0] ||
       null
     );
-  }, [sortedScenes, defaultSceneId]);
+  }, [sortedScenes, defaultSceneId, sharedView, scenesById]);
 
   const getSceneById = useCallback(
     (id: number) => scenesById.get(Number(id)) || null,
@@ -1160,6 +1174,10 @@ const warmSceneNeighborhood = useCallback(
   const getPluginTransitionOptions = useCallback(
     (toNode: any, _fromNode?: any, fromLink?: any): NavigationTransitionOptions => {
       const targetSceneId = toFiniteNumber(toNode?.id ?? fromLink?.nodeId);
+      if (!_fromNode && !fromLink && sharedView && targetSceneId === sharedView.scene) {
+        return { ...getTransitionWithEntryOrientation(null),
+          rotateTo: { yaw: sharedView.yaw, pitch: sharedView.pitch }, zoomTo: sharedView.zoom };
+      }
       const entryOrientation =
         targetSceneId !== null
           ? getNavigationEntryOrientation(targetSceneId, fromLink ?? null)
@@ -1169,7 +1187,7 @@ const warmSceneNeighborhood = useCallback(
 
       return getTransitionWithEntryOrientation(entryOrientation);
     },
-    [getNavigationEntryOrientation, getTransitionWithEntryOrientation],
+    [getNavigationEntryOrientation, getTransitionWithEntryOrientation, sharedView],
   );
 
   const goToScene = useCallback(
@@ -1217,7 +1235,7 @@ const warmSceneNeighborhood = useCallback(
   const toggleFullscreen = useCallback(async () => {
     try {
       if (!document.fullscreenElement) {
-        await containerRef.current?.requestFullscreen();
+        await shellRef.current?.requestFullscreen();
       } else {
         await document.exitFullscreen();
       }
@@ -1285,7 +1303,7 @@ const warmSceneNeighborhood = useCallback(
 
    
    
-   const initialOrientation = getSceneStartOrientation(resolvedStartScene.id);
+   const initialOrientation = sharedView ?? getSceneStartOrientation(resolvedStartScene.id);
 
 let disposed = false;
 let navigationBusy = false;
@@ -1368,7 +1386,7 @@ const finishInitialLoad = () => {
       defaultTransition: NAVIGATION_TRANSITION,
       maxFov: lens.maxFov,
       minFov: TOUR_MIN_FOV,
-      defaultZoomLvl: lens.openingZoom,
+      defaultZoomLvl: sharedView?.zoom ?? lens.openingZoom,
       zoomSpeed: 1.05,
       moveSpeed: getTourMoveSpeed(host.clientWidth, host.clientHeight, hasTouchInput, openingFov),
       moveInertia: 0.82,
@@ -1819,6 +1837,7 @@ viewer.removeEventListener(
 };
   }, [
     resolvedStartScene,
+    sharedView,
     nodes,
     getSceneById,
     getSceneStartOrientation,
@@ -1867,7 +1886,7 @@ viewer.removeEventListener(
   const currentScene = currentSceneId !== null ? scenesById.get(currentSceneId) : null;
 
   return (
-    <div className="fixed inset-0 z-[9999] w-screen h-[100dvh] flex flex-col bg-black overflow-hidden font-sans group virtual-tour-shell">
+    <div ref={shellRef} className="fixed inset-0 z-[9999] w-screen h-[100dvh] flex flex-col bg-black overflow-hidden font-sans group virtual-tour-shell">
 <style>{`
   .virtual-tour-shell .psv-loader-container,
   .virtual-tour-shell .psv-loader {
@@ -2288,68 +2307,17 @@ viewer.removeEventListener(
 )}
 		
 
-        <div className="absolute bottom-24 right-6 z-40 hidden lg:flex flex-col gap-3">
-          {hasMap && (
-            <button
-              onClick={() => setShowMap((value) => !value)}
-              className={`w-12 h-12 rounded-full flex items-center justify-center transition-colors md:backdrop-blur-md border border-white/10 shadow-lg ${
-                showMap ? "bg-primary text-black" : "bg-black/55 text-white hover:bg-black/75"
-              }`}
-              title="Plani i katit"
-              type="button"
-            >
-              <MapIcon size={20} />
-            </button>
-          )}
-
-          {canUseFullscreen && isDesktop && (
-            <button
-              onClick={toggleFullscreen}
-              className="w-12 h-12 rounded-full bg-black/55 text-white hover:bg-black/75 flex items-center justify-center transition-colors md:backdrop-blur-md border border-white/10 shadow-lg"
-              title={isFullscreen ? "Dil nga fullscreen" : "Hap fullscreen"}
-              type="button"
-            >
-              {isFullscreen ? <Minimize size={20} /> : <Maximize size={20} />}
-            </button>
-          )}
-        </div>
-
-        {hasMap && (
-          <div
-            className={`absolute bottom-24 right-20 z-40 w-64 h-48 bg-black/80 md:backdrop-blur-xl border border-white/10 rounded-2xl p-4 transition-all duration-300 transform origin-bottom-right ${
-              showMap ? "scale-100 opacity-100" : "scale-90 opacity-0 pointer-events-none"
-            }`}
-          >
-            <div
-              className="w-full h-full relative border border-white/5 rounded-xl overflow-hidden bg-white/5"
-              style={{
-                backgroundImage:
-                  "radial-gradient(rgba(255,255,255,0.1) 1px, transparent 1px)",
-                backgroundSize: "10px 10px",
-              }}
-            >
-              {sortedScenes
-                .filter((scene) => scene.positionX != null && scene.positionY != null)
-                .map((scene) => (
-                  <button
-                    key={scene.id}
-                    onMouseEnter={() => handleSceneIntent(scene.id)}
-                    onFocus={() => handleSceneIntent(scene.id)}
-                    onTouchStart={() => handleSceneIntent(scene.id)}
-                    onPointerDown={() => handleSceneIntent(scene.id)}
-                    onClick={() => void handleSceneChange(scene.id)}
-                    className={`absolute w-4 h-4 -ml-2 -mt-2 rounded-full border-2 transition-all ${
-                      currentSceneId === scene.id
-                        ? "bg-primary border-white scale-125 z-10"
-                        : "bg-white border-transparent hover:scale-110"
-                    }`}
-                    style={{ left: `${scene.positionX}%`, top: `${scene.positionY}%` }}
-                    title={scene.title}
-                    type="button"
-                  />
-                ))}
-            </div>
-          </div>
+        {isViewerVisible && currentSceneId !== null && !loadError && (
+          <AuraTourTools scenes={sortedScenes} data={floorPlan} active={currentSceneId}
+            viewer={viewerRef.current} busy={isNavigatingRef} baseUrl={shareUrl} go={handleSceneChange}>
+            {canUseFullscreen && isDesktop && (
+              <button onClick={toggleFullscreen} className="aura-tool" type="button"
+                title={isFullscreen ? "Dil nga fullscreen" : "Hap fullscreen"}
+                aria-label={isFullscreen ? "Dil nga fullscreen" : "Hap fullscreen"}>
+                {isFullscreen ? <Minimize size={19} /> : <Maximize size={19} />}
+              </button>
+            )}
+          </AuraTourTools>
         )}
 
 <div className="absolute bottom-0 left-0 right-0 h-24 bg-gradient-to-t from-black/95 via-black/65 to-transparent flex items-end justify-center pb-4 px-4 opacity-100 md:opacity-0 md:group-hover:opacity-100 transition-opacity duration-300">

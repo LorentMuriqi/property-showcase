@@ -1,3 +1,4 @@
+import { readTourOwner } from "@/lib/auraPlanStore";
 import { useEffect, useState } from "react";
 import { supabase } from "@/lib/supabase";
 import { VirtualTour360 } from "@/components/VirtualTour360";
@@ -15,6 +16,7 @@ export default function PropertyVirtualTourViewer({
   onClose?: () => void;
 }) {
   const [scenes, setScenes] = useState<any[]>([]);
+  const [floorPlan, setFloorPlan] = useState<unknown>(null);
   const [loading, setLoading] = useState(true);
   
   const [showAura360Branding, setShowAura360Branding] =
@@ -24,14 +26,8 @@ export default function PropertyVirtualTourViewer({
     const loadScenes = async () => {
       setLoading(true);
 
-const { data: propertyData, error: propertyError } =
-  await supabase
-    .from("properties")
-    .select(
-      "virtual_tour_status, show_aura360_branding",
-    )
-    .eq("id", propertyId)
-    .single();
+const { data: propertyData, error: propertyError } = await readTourOwner(false, propertyId, false);
+setFloorPlan(propertyData?.aura_floor_plan ?? null);
 
 if (
   propertyError ||
@@ -148,6 +144,8 @@ const normalized = sceneData.map((scene) => ({
     return (
 <VirtualTour360
   scenes={scenes}
+  floorPlan={floorPlan}
+  shareUrl={"/tour/" + encodeURIComponent(String(propertyId))}
   defaultSceneId={defaultScene?.id ?? scenes[0]?.id}
   onClose={onClose}
   showAura360Branding={showAura360Branding}
