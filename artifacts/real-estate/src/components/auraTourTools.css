@@ -41,3 +41,8 @@
 @container (max-width:640px) and (height > 470px) {
   .aura-plan-pop.expanded{width:calc(100% - 8px);height:calc(100% - 94px);padding:0 7px;bottom:8px;transform:translateX(50%)}
 }
+
+.aura-tools.aura-house-open{z-index:110000!important;pointer-events:auto}
+.aura-house-open .aura-tool-rail{visibility:hidden}
+.ah-loading{position:absolute;inset:0;display:flex;gap:10px;align-items:center;justify-content:center;color:white;background:#172129;z-index:5;pointer-events:auto}
+@container (max-height:355px){.aura-tool-rail:has([aria-label="Dollhouse 3D"]){grid-template-columns:repeat(2,39px);display:grid;bottom:76px}.aura-tools:has([aria-label="Dollhouse 3D"]) .aura-pop:not(.expanded){right:106px;width:min(323px,calc(100% - 118px))}}

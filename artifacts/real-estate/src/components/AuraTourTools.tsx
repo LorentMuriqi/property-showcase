@@ -1,6 +1,7 @@
 import { lazy, Suspense, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import type { Viewer } from "@photo-sphere-viewer/core";
 import {
+  Box,
   Check,
   ChevronDown,
   Copy,
@@ -13,6 +14,7 @@ import {
   X,
 } from "lucide-react";
 import { initialPlan, readPlan, shareAddress, type MapScene } from "@/lib/auraPlan";
+import HouseLoader from "./house/AuraHouseLoader";
 import "./auraTourTools.css";
 
 // Only download the interactive board when the visitor asks for it.
@@ -42,7 +44,7 @@ export function AuraTourTools({ scenes, data, active, viewer, busy, baseUrl, go,
     return plan.floors.filter(f => placed.has(f.id));
   }, [plan]);
   const current = plan.pins[active]?.floor;
-  const [panel, setPanel] = useState<"map" | "share" | null>(null);
+  const [panel, setPanel] = useState<"map" | "share" | "3d" | null>(null);
   const [large, setLarge] = useState(false);
   const [level, setLevel] = useState<string>();
   const floor = levels.find(f => f.id === level) ?? levels.find(f => f.id === current) ?? levels[0];
@@ -117,10 +119,18 @@ export function AuraTourTools({ scenes, data, active, viewer, busy, baseUrl, go,
     setLarge(false);
     if (id !== active) void go(id);
   };
+  const available=plan.house?.v===1 && plan.house.enabled===true &&
+    Array.isArray(plan.house.levels) && plan.house.levels.some(l=>l&&Array.isArray(l.rooms)&&l.rooms.some(r=>r&&plan.pins[r.scene]?.floor===l.floor));
+  const showing3d=panel==="3d"&&available;
   const shown = panel === "map" && floor;
   return (
-    <div className="aura-tools" onPointerDown={e => e.stopPropagation()} onClick={e => e.stopPropagation()}>
+    <div className={"aura-tools"+(showing3d?" aura-house-open":"")} onPointerDown={e => e.stopPropagation()} onClick={e => e.stopPropagation()}>
+      {showing3d && <HouseLoader plan={plan} scenes={scenes} active={active} close={close}
+        go={id=>{if(!busy.current){close();navigate(id)}}} />}
       <div className="aura-tool-rail">
+        {available && <button type="button" className="aura-tool" aria-label="Dollhouse 3D"
+          title="Dollhouse 3D" aria-expanded={showing3d}
+          onClick={e=>{trigger.current=e.currentTarget;setPanel("3d")}}><Box size={19}/></button>}
         {!!levels.length && (
           <button
             type="button"

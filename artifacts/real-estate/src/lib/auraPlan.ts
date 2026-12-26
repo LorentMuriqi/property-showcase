@@ -2,10 +2,12 @@
  * A bearing is clockwise from image up. Panorama yaw/pitch stay in PSV radians. */
 export type Floor = { id: string; name: string; image: string };
 export type Pin = { floor: string; x: number; y: number; offset: number | null };
-export type Plan = { v: 1; rev: string; floors: Floor[]; pins: Record<string, Pin> };
+export type Plan = { house?: import("./house/geometry").House; v: 1; rev: string; floors: Floor[]; pins: Record<string, Pin> };
 export type MapScene = {
   id: number;
   title: string;
+  imageUrl?: string;
+  thumbnailUrl?: string | null;
   positionX?: number | null;
   positionY?: number | null;
   initialYaw?: number | null;
@@ -86,7 +88,7 @@ export function readPlan(value: unknown, scenes: readonly MapScene[]): Plan | nu
       return null;
     pins[scene.id] = { x: pin.x, y: pin.y, floor: pin.floor, offset: pin.offset };
   }
-  return { v: 1, rev: p.rev, floors, pins };
+  return { v: 1, rev: p.rev, floors, pins, ...(p.house && typeof p.house === "object" ? { house: p.house } : {}) };
 }
 
 export function bearing(a: { x: number; y: number }, b: { x: number; y: number }, ratio: number) {

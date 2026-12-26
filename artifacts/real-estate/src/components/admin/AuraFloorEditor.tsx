@@ -1,10 +1,14 @@
-import { memo, useCallback, useEffect, useMemo, useState } from "react";
-import { ArrowDown, ArrowUp, Check, ChevronDown, Compass, Crosshair, Layers, Plus, Save, Trash2 } from "lucide-react";
+import { lazy, Suspense, memo, useCallback, useEffect, useMemo, useState } from "react";
+import { Box, ArrowDown, ArrowUp, Check, ChevronDown, Compass, Crosshair, Layers, Plus, Save, Trash2 } from "lucide-react";
 import { bearing, degrees, initialPlan, radarOffset, readPlan, validPlanImage, wrap,
   type Floor, type MapScene, type Plan } from "@/lib/auraPlan";
 import { saveTourPlan } from "@/lib/auraPlanStore";
 import AuraFloorBoard from "@/components/AuraFloorBoard";
 import "./auraFloorEditor.css";
+
+const Studio = lazy(() => import("../house/AuraStudio").catch(() => ({
+  default: () => <p role="alert">Studio 3D nuk u hap. Ruaj punën dhe rifresko faqen.</p>,
+})));
 
 type Props = {
   client: boolean; owner: string; data: unknown; legacy?: boolean;
@@ -18,6 +22,7 @@ const makeId = () => globalThis.crypto?.randomUUID?.() ??
 export const AuraFloorEditor = memo(function AuraFloorEditor({ client, owner, data, scenes, legacy, onSaved }: Props) {
   const stored = useMemo(() => data == null ? initialPlan(scenes) : readPlan(data, scenes), [scenes, data]);
   const [draft, setDraft] = useState<Plan | null>(null);
+  const [studio, setStudio] = useState(false);
   const [open, setOpen] = useState(false);
   const [floorId, setFloorId] = useState("");
   const [sceneId, setSceneId] = useState<number>();
@@ -130,6 +135,18 @@ export const AuraFloorEditor = memo(function AuraFloorEditor({ client, owner, da
     if (!next) { setStatus("Kontrollo emrat, figurat dhe pikat e kateve."); return; }
     setSaving(true); setStatus("");
     try {
+      if (next.house?.v === 1) {
+        const { houseData } = await import("@/lib/house/geometry");
+        const cleaned = houseData(next);
+        if (!Array.isArray(next.house.levels) || next.house.levels.some(l=>!Array.isArray(l?.rooms))) {
+          setStatus("Formati 3D nuk njihet. Ruajtja u ndal për të mbrojtur të dhënat."); return;
+        }
+        const before = next.house.levels.reduce((n,l) => n + l.rooms.length, 0);
+        const remaining = cleaned.levels.reduce((n,l) => n + l.rooms.length, 0);
+        if (remaining < before && !window.confirm("Disa kamera janë hequr ose ndodhen jashtë konturit. Të hiqen edhe " + (before-remaining) + " konture 3D?")) return;
+        if (!remaining) cleaned.enabled = false;
+        next.house = cleaned;
+      }
       await saveTourPlan(client, owner, next, draft.rev);
       onSaved(next); setDraft(null); setApplied(true); setAim(false);
       setStatus("Plani u ruajt. Mund ta provosh te Preview i Turit.");
@@ -216,6 +233,17 @@ export const AuraFloorEditor = memo(function AuraFloorEditor({ client, owner, da
             </>}
           </div>
         </div>
+        <div className="ap-tools">
+          <button type="button" className="ap-btn" aria-expanded={studio} onClick={()=>setStudio(!studio)}>
+            <Box size={16}/>{studio?"Mbyll studion 3D":"Dollhouse 3D"}</button>
+          <span className="text-muted-foreground">{plan.house?.enabled?"3D aktiv":"3D opsional"}</span>
+        </div>
+        {studio && (waiting || !scene || !ratio ? <p className="ap-notice">Kontrollo figurën e katit ose lëre linkun bosh.</p> :
+          <Suspense fallback={<p role="status">Po hapet studio 3D…</p>}>
+            <Studio key={JSON.stringify([floor.id,scene.id,floor.image,plan.rev])}
+              plan={plan} scenes={scenes} scene={scene} floor={floor} ratio={ratio}
+              change={edit} select={(id:number)=>{setAim(false);setSceneId(id);setFloorId(plan.pins[id]?.floor??floor.id)}}/>
+          </Suspense>)}
         <div className="ap-save">
           <button type="button" className="ap-btn" disabled={!draft || saving}
             onClick={() => { setDraft(null); setAim(false); setApplied(false); setStatus(""); }}>Anulo ndryshimet</button>
