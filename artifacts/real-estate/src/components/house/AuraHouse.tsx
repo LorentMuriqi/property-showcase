@@ -5,16 +5,17 @@ import {
   ChevronDown,
   Grid2X2,
   LocateFixed,
-  MapPin,
+  DoorOpen,
   Minus,
   Plus,
   RotateCcw,
   X,
 } from "lucide-react";
-import type { MapScene, Plan } from "@/lib/auraPlan";
+import { readPlan, type MapScene, type Plan } from "@/lib/auraPlan";
+import { supabase } from "@/lib/supabase";
 import { houseData, covers, type Depth } from "@/lib/house/geometry";
 import { renderHouse } from "@/lib/house/render";
-import { getAuraDeviceProfile } from "@/lib/auraPerformance";
+
 import "./house.css";
 
 type Props = {
@@ -26,18 +27,138 @@ type Props = {
   test?: { id: number; data: Depth };
   editor?: boolean;
 };
-export default function AuraHouse({ plan, scenes, active, close, go, test, editor }: Props) {
+export default function AuraHouse(props: Props) {
+  const info = props.plan.auto3d;
+  if (!info?.enabled || !info.key) return <House {...props} />;
+  return <Automatic key={info.key} {...props} />;
+}
+
+function Automatic(props: Props) {
+  const { plan, scenes, close } = props;
+  const flag = plan.auto3d!;
+  const [loaded, setLoaded] = useState<{ plan: Plan; detail: Record<string, string> }>();
+  const [failed, fail] = useState(false);
+  const [retry, again] = useState(0);
+  const init = useRef({ flag, plan, scenes });
+  const panel = useRef<HTMLDivElement>(null);
+  useEffect(() => {
+    const abort = new AbortController();
+    const { flag, plan, scenes } = init.current;
+    const timer = window.setTimeout(() => {
+      abort.abort();
+      fail(true);
+    }, 20000);
+    panel.current?.focus({ preventScroll: true });
+    async function load() {
+      const route = location.pathname.match(/(?:^|\/)client-tour\/([^/]+)/);
+      const token = flag.client && route ? decodeURIComponent(route[1]) : null;
+      const { data, error } = await supabase
+        .rpc("aura_load_auto3d_v1", {
+          p_key: flag.key,
+          p_owner: flag.owner,
+          p_client: flag.client,
+          p_token: token,
+        })
+        .abortSignal(abort.signal);
+      if (abort.signal.aborted) return;
+      if (error || data?.v !== 1 || !Array.isArray(data.levels) || !data.pins) throw Error();
+      const synthetic = readPlan(
+        {
+          v: 1,
+          rev: plan.rev,
+          floors: plan.floors,
+          pins: data.pins,
+          house: { v: 1, enabled: true, levels: data.levels },
+        },
+        scenes,
+      );
+      if (!synthetic) throw Error();
+      const h = houseData(synthetic);
+      if (!h.levels.some(l => l.rooms.length)) throw Error();
+      const detail: Record<string, string> = {};
+      for (const l of h.levels)
+        for (const r of l.rooms) {
+          // Automatic captures contain no external URLs. Only scene IDs
+          // from this tour can select a photo or a stereo surface.
+          delete r.depth;
+          const s = data.detail?.[r.scene];
+          if (typeof s === "string" && s.length <= 180000) detail[r.scene] = s;
+        }
+      setLoaded({ plan: { ...synthetic, house: h }, detail });
+    }
+    void load()
+      .catch(() => {
+        if (!abort.signal.aborted) fail(true);
+      })
+      .finally(() => clearTimeout(timer));
+    return () => {
+      clearTimeout(timer);
+      abort.abort();
+    };
+  }, [retry]);
+  if (loaded) return <House {...props} plan={loaded.plan} detail={loaded.detail} />;
+  return (
+    <div
+      role="dialog"
+      aria-modal="true"
+      aria-label="Dollhouse 3D"
+      className="ah-shell"
+      ref={panel}
+      tabIndex={-1}
+    >
+      <header>
+        <Box size={19} />
+        <strong>Dollhouse 3D</strong>
+        <button type="button" style={{ marginLeft: "auto" }} aria-label="Mbyll 3D" onClick={close}>
+          <X size={20} />
+        </button>
+      </header>
+      <div className="ah-unavailable" role="status">
+        {failed ? (
+          <div>
+            Modeli nuk u hap. Mund të kthehesh te turi.
+            <button
+              type="button"
+              style={{ padding: "0 16px", margin: "16px auto" }}
+              onClick={() => {
+                fail(false);
+                again(n => n + 1);
+              }}
+            >
+              Provo përsëri
+            </button>
+          </div>
+        ) : (
+          "Po hapet modeli 3D…"
+        )}
+      </div>
+    </div>
+  );
+}
+
+function House({
+  plan,
+  scenes,
+  active,
+  close,
+  go,
+  test,
+  editor,
+  detail,
+}: Props & { detail?: Record<string, string> }) {
   const levels = useMemo(() => houseData(plan).levels.filter(l => l.rooms.length), [plan]);
   const [level, setLevel] = useState(
     () => levels.find(l => l.floor === plan.pins[active]?.floor)?.floor ?? levels[0]?.floor ?? "",
   );
   const visible = useMemo(() => levels.filter(l => !level || l.floor === level), [levels, level]);
-  const [photos, setPhotos] = useState(() => editor || !getAuraDeviceProfile().isSlowConnection);
+  const [photos, setPhotos] = useState(
+    () => editor || !(navigator as Navigator & { connection?: { saveData?: boolean } }).connection?.saveData,
+  );
   const [status, report] = useState("");
   const [failed, setFailed] = useState(false);
   const host = useRef<HTMLDivElement>(null),
     wrap = useRef<HTMLDivElement>(null);
-  const pins = useRef(new Map<number, HTMLButtonElement>());
+
   const api = useRef<ReturnType<typeof renderHouse> | undefined>(undefined);
   const callbacks = useRef({ go, close });
   callbacks.current = { go, close };
@@ -63,7 +184,7 @@ export default function AuraHouse({ plan, scenes, active, close, go, test, edito
         plan,
         levels: visible,
         active,
-        pins: pins.current,
+        detail,
         photos,
         test,
         onNavigate: id => callbacks.current.go(id),
@@ -78,7 +199,7 @@ export default function AuraHouse({ plan, scenes, active, close, go, test, edito
     } catch {
       setFailed(true);
     }
-  }, [visible, active, plan, scenes, photos, failed, options.length, test]);
+  }, [visible, active, plan, scenes, photos, failed, options.length, test, detail]);
   useEffect(() => {
     const root = wrap.current;
     if (!root) return;
@@ -160,23 +281,6 @@ export default function AuraHouse({ plan, scenes, active, close, go, test, edito
       <div className="ah-stage" ref={host}>
         {usable ? (
           <>
-            {options.map(({ s, i }) => (
-              <button
-                type="button"
-                key={s.id}
-                className="ah-pin"
-                ref={el => {
-                  if (el) pins.current.set(s.id, el);
-                  else pins.current.delete(s.id);
-                }}
-                aria-current={s.id === active ? "location" : undefined}
-                title={s.title}
-                aria-label={"Hap " + s.title + " · " + (i + 1)}
-                onClick={() => go(s.id)}
-              >
-                <span>{i + 1}</span>
-              </button>
-            ))}
             <div className="ah-axis">
               <button
                 type="button"
@@ -226,7 +330,7 @@ export default function AuraHouse({ plan, scenes, active, close, go, test, edito
         )}
       </div>
       <footer>
-        <MapPin size={17} />
+        <DoorOpen size={17} />
         <label className="ah-select">
           <select
             aria-label="Hap skenën nga 3D"
@@ -238,13 +342,13 @@ export default function AuraHouse({ plan, scenes, active, close, go, test, edito
             </option>
             {options.map(({ s, i }) => (
               <option value={s.id} key={s.id}>
-                {i + 1} · {s.title}
+                {s.title || "Skena " + (i + 1)}
               </option>
             ))}
           </select>
           <ChevronDown size={14} />
         </label>
-        <small>Zvarrit për rrotullim · Dy gishta për lëvizje dhe zmadhim</small>
+        <small>Rrotullo me tërheqje · Prek dhomën për të hyrë</small>
         {usable && (
           <button
             type="button"

@@ -23,7 +23,7 @@ type Input = {
   scenes: MapScene[];
   levels: Level[];
   active: number;
-  pins: Map<number, HTMLButtonElement>;
+  detail?: Record<string, string>;
   photos: boolean;
   test?: { id: number; data: Depth };
   onNavigate: (id: number) => void;
@@ -31,6 +31,17 @@ type Input = {
   fail: () => void;
 };
 type Job = { room: Space; scene: MapScene; depth?: string; group: T.Group; floor: T.Mesh; walls: T.Mesh };
+function unpack(room: Space, payload: string) {
+  const d = roomDepth(room, 256),
+    bytes = atob(payload);
+  if (bytes.length % 4 || bytes.length > d.meters.length * 4) throw Error("Invalid stereo data");
+  for (let i = 0; i < bytes.length; i += 4) {
+    const j = bytes.charCodeAt(i) * 256 + bytes.charCodeAt(i + 1);
+    const meters = (bytes.charCodeAt(i + 2) * 256 + bytes.charCodeAt(i + 3)) / 1000;
+    if (j < d.meters.length && meters > 0.15 && meters < d.meters[j]) d.meters[j] = meters;
+  }
+  return d;
+}
 const half = Math.PI / 2;
 function triangles(position: number[], indices: number[]) {
   const g = new T.BufferGeometry();
@@ -101,30 +112,120 @@ function rangeTexture(depth: Depth, width: number) {
   tex.needsUpdate = true;
   return tex;
 }
-function surfaceMaterial(c: Camera, map: T.Texture, range: T.Texture, both = false) {
+// A raised piece of furniture hides pixels in its source panorama. Fill
+// newly exposed areas from the nearest unoccluded samples on the same
+// surface, rather than drawing a second copy on the wall or floor.
+function background(room: Space, photo: HTMLCanvasElement, depth: Depth) {
+  const w = 256,
+    h = 128,
+    N = w * h,
+    base = roomDepth(room, w);
+  const canvas = document.createElement("canvas");
+  canvas.width = w;
+  canvas.height = h;
+  const ctx = canvas.getContext("2d")!;
+  ctx.drawImage(photo, 0, 0, w, h);
+  const rgb = ctx.getImageData(0, 0, w, h).data;
+  canvas.width = canvas.height = 1;
+  const data = new Uint8Array(rgb),
+    label = new Int8Array(N),
+    holes = new Uint8Array(N);
+  const fallback = new Float32Array(8);
+  for (let y = 0; y < h; y++) {
+    const dy = Math.sin((0.5 - (y + 0.5) / h) * Math.PI);
+    for (let x = 0; x < w; x++) {
+      const i = y * w + x,
+        d = base.meters[i],
+        floor = room.camera.y + d * dy < 0.013;
+      const t =
+        depth.meters[
+          Math.floor(((y + 0.5) * depth.height) / h) * depth.width + Math.floor(((x + 0.5) * depth.width) / w)
+        ];
+      const kind = Number(floor);
+      label[i] = kind;
+      if (t > 0 && t < d - 0.085) {
+        holes[i] = 1;
+        continue;
+      }
+      for (let k = 0; k < 3; k++) fallback[4 * kind + k] += rgb[4 * i + k];
+      fallback[4 * kind + 3]++;
+    }
+  }
+  const dirs = [1, -1, w, -w, w + 1, w - 1, 1 - w, -1 - w];
+  for (let i = w; i < N - w; i++) {
+    if (!holes[i]) continue;
+    let sum = 0,
+      r = 0,
+      g = 0,
+      b = 0;
+    const surface = label[i],
+      x = i % w;
+    for (const step of dirs) {
+      const dx =
+        step === 1 || step === w + 1 || step === 1 - w
+          ? 1
+          : step === -1 || step === w - 1 || step === -w - 1
+            ? -1
+            : 0;
+      for (let d = 1; d <= 68; d++) {
+        const j = i + step * d + (x + d * dx < 0 ? w : x + d * dx >= w ? -w : 0);
+        if (j < w || j >= N - w || label[j] !== surface) break;
+        if (holes[j] || holes[j - 1] || holes[j + 1] || holes[j - w] || holes[j + w]) continue;
+        const weight = 1 / (d * d + 10);
+        sum += weight;
+        r += rgb[4 * j] * weight;
+        g += rgb[4 * j + 1] * weight;
+        b += rgb[4 * j + 2] * weight;
+        break;
+      }
+    }
+    const scale = surface ? 0.91 : 0.95;
+    for (let k = 0; k < 3; k++)
+      data[4 * i + k] = Math.round(
+        scale *
+          (sum
+            ? (k === 0 ? r : k === 1 ? g : b) / sum
+            : fallback[4 * surface + k] / Math.max(1, fallback[4 * surface + 3])),
+      );
+  }
+  const tex = new T.DataTexture(data, w, h, T.RGBAFormat);
+  tex.colorSpace = T.SRGBColorSpace;
+  tex.minFilter = tex.magFilter = T.LinearFilter;
+  tex.wrapS = T.RepeatWrapping;
+  tex.needsUpdate = true;
+  return tex;
+}
+
+function surfaceMaterial(c: Camera, map: T.Texture, range: T.Texture, height: number, both = false) {
   return new T.ShaderMaterial({
     side: both ? T.DoubleSide : T.FrontSide,
     uniforms: {
       pano: { value: map },
+      fill: { value: map },
       radial: { value: range },
       isShell: { value: !both },
+      height: { value: height },
       eye: { value: new T.Vector3(c.x, c.y, c.z) },
       heading: { value: c.offset },
     },
     vertexShader: `varying vec3 pos;
     void main(){ pos=position;gl_Position=projectionMatrix*modelViewMatrix*vec4(position,1.); }`,
-    fragmentShader: `uniform sampler2D pano; uniform sampler2D radial; uniform bool isShell; uniform float heading; uniform vec3 eye; varying vec3 pos;
+    fragmentShader: `uniform sampler2D pano; uniform sampler2D fill; uniform sampler2D radial; uniform bool isShell; uniform float heading; uniform float height; uniform vec3 eye; varying vec3 pos;
     void main(){
      vec3 d=pos-eye;
      float yaw=atan(d.x,-d.z)-heading;
      vec2 uv=vec2(fract(.5+yaw/6.28318530718),.5-atan(d.y,length(d.xz))/3.14159265359);
-     vec3 c=texture2D(pano,uv).rgb;
+     // Derivatives wrap at the equirectangular seam.
+     vec2 dx=dFdx(uv),dy=dFdy(uv);
+     dx.x-=floor(dx.x+.5);dy.x-=floor(dy.x+.5);
+     vec3 c=textureGrad(pano,uv,dx,dy).rgb;
      if(isShell){
       vec2 packDepth=texture2D(radial,uv).rg;
       float depth=dot(packDepth,vec2(65280.,255.))*.001;
       float mask=step(.02,depth)*smoothstep(.055+.018*depth,.14+.022*depth,length(d)-depth);
-      vec3 base=mix(vec3(.38,.31,.235),vec3(.70,.68,.62),step(.01,pos.y));
+      vec3 base=texture2D(fill,uv).rgb;
       c=mix(c,base,mask);
+      c=mix(c,vec3(.68,.65,.60),smoothstep(height-.045,height-.018,pos.y));
      }
      float ao=.81+.19*smoothstep(0.,.16,pos.y);
      gl_FragColor=vec4(c*mix(ao,1.,step(pos.y,.001)),1.);
@@ -134,7 +235,7 @@ function surfaceMaterial(c: Camera, map: T.Texture, range: T.Texture, both = fal
 }
 
 export function renderHouse(input: Input) {
-  const { container, levels, scenes, plan, pins, active, report, onNavigate } = input;
+  const { container, levels, scenes, plan, active, report, onNavigate } = input;
   const profile = getAuraDeviceProfile();
   const small = profile.isLowMemory || profile.isMobile;
   const low = profile.isSlowConnection || profile.isLowMemory;
@@ -183,9 +284,9 @@ export function renderHouse(input: Input) {
     const light = new T.DirectionalLight(0xfff1dd, 2.1);
     light.position.set(-5, 10, 7);
     scene.add(light, new T.HemisphereLight(0xfff9f0, 0xc0d6ef, 1.66));
-    const slab = keep(new T.MeshLambertMaterial({ color: 0x62594d, side: T.DoubleSide }));
+    const slab = keep(new T.MeshLambertMaterial({ color: 0x5e5850, side: T.DoubleSide }));
     const white = keep(new T.MeshLambertMaterial({ color: 0xeee7da }));
-    const gold = keep(new T.LineBasicMaterial({ color: 0x978266 }));
+    const gold = keep(new T.LineBasicMaterial({ color: 0x665a48 }));
     let levelY = 0;
     for (const l of levels) {
       const group = new T.Group();
@@ -256,19 +357,6 @@ export function renderHouse(input: Input) {
         view.updateProjectionMatrix();
         view.updateMatrixWorld();
         renderer.render(scene, view);
-        places.forEach((loc, id) => {
-          const btn = pins.get(id);
-          if (!btn) return;
-          scratch.copy(loc).project(view);
-          btn.style.visibility =
-            Math.max(Math.abs(scratch.x), Math.abs(scratch.y)) > 1 ? "hidden" : "visible";
-          btn.style.transform =
-            "translate(" +
-            (((1 + scratch.x) * width) / 2).toFixed(1) +
-            "px," +
-            (((1 - scratch.y) * height) / 2).toFixed(1) +
-            "px) translate(-50%,-50%)";
-        });
       } catch {
         input.fail();
       }
@@ -281,9 +369,9 @@ export function renderHouse(input: Input) {
       height = container.clientHeight;
       if (!width || !height) return;
       fit =
-        1.09 *
+        1.04 *
         Math.max(
-          (Math.hypot(size.x, size.z) * 0.78 + size.y * 0.78) / 2,
+          (Math.hypot(size.x, size.z) * 0.77 + size.y * 0.75) / 2,
           (Math.hypot(size.x, size.z) * height) / (width * 2),
           0.8,
         );
@@ -396,8 +484,24 @@ export function renderHouse(input: Input) {
         new T.Vector2(((e.clientX - r.left) / r.width) * 2 - 1, 1 - (2 * (e.clientY - r.top)) / r.height),
         view,
       );
-      const id = cast.intersectObjects(targets, false)[0]?.object.userData.scene;
-      if (id) onNavigate(id);
+      const hit = cast.intersectObjects(targets, false)[0];
+      if (!hit) return;
+      const id = hit.object.userData.scene as number;
+      const l = levels.find(t => t.floor === plan.pins[id]?.floor);
+      const room = l?.rooms.find(r => r.scene === id);
+      let nearest = id,
+        min = Infinity;
+      if (l && room)
+        for (const [key, v] of places) {
+          const p = plan.pins[key];
+          if (p.floor !== l.floor || !covers(room.polygon, p.x, p.y)) continue;
+          const d = (v.x - hit.point.x) ** 2 + (v.z - hit.point.z) ** 2;
+          if (d < min) {
+            min = d;
+            nearest = key;
+          }
+        }
+      if (nearest) onNavigate(nearest);
     };
     for (const ev of ["pointerup", "pointercancel", "lostpointercapture"]) listen(canvas, ev, up);
     listen(canvas, "contextmenu", e => e.preventDefault());
@@ -414,7 +518,15 @@ export function renderHouse(input: Input) {
     );
     async function load() {
       const total = levels.reduce((n, l) => n + l.rooms.length, 0);
-      const max = low ? 3 : small ? 7 : 18;
+      // Spread a fixed texture budget across rooms, loading the active
+      // scene first. The ordinary panorama path never allocates any of this.
+      const max = low ? 10 : small ? 26 : 64;
+      const targetWidth = Math.min(
+        low ? 512 : small ? 1024 : 1536,
+        Math.sqrt((2 * (low ? 1350000 : small ? 3200000 : 11000000)) / Math.min(max, Math.max(1, total))),
+      );
+      const resolution = Math.max(384, Math.floor(targetWidth / 64) * 64);
+      const empty = keep(rangeTexture({ width: 2, height: 1, meters: new Float32Array(2) }, 2));
       const selected = jobs
         .sort(
           (a, b) =>
@@ -428,35 +540,46 @@ export function renderHouse(input: Input) {
         if (signal.aborted) return;
         report("Po ngarkohen pamjet · " + (n + 1) + "/" + selected.length);
         try {
-          const img = await panorama(j.scene, low ? 512 : small ? 768 : 1024, signal, small || total > 10);
+          const img = await panorama(j.scene, resolution, signal, low || total > 10);
           if (signal.aborted) return;
           const tex = keep(new T.CanvasTexture(img));
           tex.colorSpace = T.SRGBColorSpace;
           tex.flipY = false;
           tex.wrapS = T.RepeatWrapping;
-          tex.generateMipmaps = false;
-          tex.minFilter = T.LinearFilter;
-          const range = keep(rangeTexture(roomDepth(j.room, small ? 256 : 512), 512));
-          const mat = keep(surfaceMaterial(j.room.camera, tex, range));
+          tex.generateMipmaps = !low;
+          tex.minFilter = low ? T.LinearFilter : T.LinearMipmapLinearFilter;
+          tex.anisotropy = small ? 1 : Math.min(4, renderer.capabilities.getMaxAnisotropy());
+          const range = empty;
+          const mat = keep(surfaceMaterial(j.room.camera, tex, range, j.room.height));
           j.floor.material = mat;
           j.walls.material = mat;
           ok++;
           draw();
-          if (j.depth || input.test?.id === j.scene.id) {
+          const packed = input.detail?.[j.scene.id];
+          if (j.depth || packed || input.test?.id === j.scene.id) {
             try {
-              const map = input.test?.id === j.scene.id ? input.test.data : await loadDepth(j.depth!, signal);
+              const map =
+                input.test?.id === j.scene.id
+                  ? input.test.data
+                  : packed
+                    ? unpack(j.room, packed)
+                    : await loadDepth(j.depth!, signal);
               if (signal.aborted) return;
-              const cols = low
-                ? 128
-                : small
-                  ? total > 3
-                    ? 128
-                    : 256
-                  : total > 6
-                    ? 192
-                    : total > 3
-                      ? 256
-                      : 512;
+              const cols = packed
+                ? low || total > 12
+                  ? 128
+                  : 256
+                : low
+                  ? 128
+                  : small
+                    ? total > 3
+                      ? 128
+                      : 256
+                    : total > 6
+                      ? 192
+                      : total > 3
+                        ? 256
+                        : 512;
               const m = reliefMesh(j.room, map, cols);
               if (m.indices.length) {
                 const geo = keep(new T.BufferGeometry());
@@ -464,7 +587,11 @@ export function renderHouse(input: Input) {
                 geo.setIndex(m.indices);
                 const relief = keep(rangeTexture(map, small ? 256 : 512));
                 mat.uniforms.radial.value = relief;
-                const mesh = new T.Mesh(geo, keep(surfaceMaterial(j.room.camera, tex, relief, true)));
+                mat.uniforms.fill.value = keep(background(j.room, img, map));
+                const mesh = new T.Mesh(
+                  geo,
+                  keep(surfaceMaterial(j.room.camera, tex, relief, j.room.height, true)),
+                );
                 mesh.userData.scene = j.scene.id;
                 j.group.add(mesh);
                 targets.push(mesh);

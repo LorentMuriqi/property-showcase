@@ -5,7 +5,7 @@
   display: grid;
   grid-template-rows: auto minmax(0, 1fr) auto;
   pointer-events: auto;
-  background: radial-gradient(ellipse at 46% 48%, #354450 0%, #1c272f 52%, #10171d 96%);
+  background: radial-gradient(ellipse at 48% 46%, #273139 0%, #161e24 54%, #090d10 96%);
   outline: none;
   isolation: isolate;
   color: #fafafa;
@@ -124,8 +124,6 @@
   isolation: isolate;
   min-height: 0;
   overflow: hidden;
-  background-image: radial-gradient(#a2b9c717 0.9px, transparent 0.9px);
-  background-size: 24px 24px;
 }
 .ah-stage canvas {
   width: 100%;
@@ -138,41 +136,6 @@
 }
 .ah-stage canvas:active {
   cursor: grabbing;
-}
-.ah-shell .ah-pin {
-  position: absolute;
-  left: 0;
-  top: 0;
-  width: 37px;
-  height: 37px;
-  background: transparent !important;
-  border: 0;
-  visibility: hidden;
-  z-index: 1;
-}
-.ah-pin span {
-  display: grid;
-  place-items: center;
-  border-radius: 50%;
-  min-width: 25px;
-  height: 25px;
-  background: #1e2932;
-  color: white;
-  font-size: 12px;
-  font-weight: 650;
-  box-shadow: 0 1px 7px #0007;
-  border: 1.5px solid #fff;
-  padding: 0 3px;
-}
-.ah-shell .ah-pin:is(:hover, :focus-visible, [aria-current="location"]) {
-  z-index: 2;
-}
-.ah-pin:is(:hover, :focus-visible, [aria-current="location"]) span {
-  color: #171a1d;
-  background: #ffd36a;
-  box-shadow:
-    0 0 0 2px #242b30,
-    0 2px 10px #0007;
 }
 .ah-axis {
   position: absolute;

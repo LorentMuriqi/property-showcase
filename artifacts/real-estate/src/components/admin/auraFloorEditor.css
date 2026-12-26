@@ -176,3 +176,49 @@
   height: 100%;
   border-radius: 12px;
 }
+
+.aura-editor .ap-auto {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 12px;
+  padding: 15px 0 0;
+  margin-top: 16px;
+  border-top: 1px solid #89898938;
+}
+.ap-auto > svg {
+  color: #c99735;
+  flex: none;
+}
+.ap-auto .ap-grow {
+  min-width: min(160px, 100%);
+}
+.ap-auto .ap-btn[role="switch"] {
+  border: 0;
+  gap: 9px;
+  padding: 6px 2px;
+}
+.ap-auto [role="switch"] > span {
+  width: 39px;
+  height: 23px;
+  padding: 3px;
+  border-radius: 16px;
+  background: #878e96;
+  display: flex;
+}
+.ap-auto [role="switch"] > span::after {
+  content: "";
+  width: 17px;
+  height: 17px;
+  border-radius: 50%;
+  background: white;
+  box-shadow: 0 1px 3px #0003;
+}
+.ap-auto [aria-checked="true"] > span {
+  background: #b48322;
+  justify-content: flex-end;
+}
+.ap-auto [role="switch"]:focus-visible {
+  outline: 2px solid #c99735;
+  outline-offset: 3px;
+}

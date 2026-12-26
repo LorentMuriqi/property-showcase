@@ -2,7 +2,29 @@
  * A bearing is clockwise from image up. Panorama yaw/pitch stay in PSV radians. */
 export type Floor = { id: string; name: string; image: string };
 export type Pin = { floor: string; x: number; y: number; offset: number | null };
-export type Plan = { house?: import("./house/geometry").House; v: 1; rev: string; floors: Floor[]; pins: Record<string, Pin> };
+export type Auto3D = {
+  v: 1;
+  enabled: boolean;
+  owner: string;
+  client: boolean;
+  key: string;
+  stamp: string;
+  rooms: number;
+  used: number;
+  separate: number;
+  detail: number;
+  ai?: number;
+  stereo?: number;
+  unavailable?: boolean;
+};
+export type Plan = {
+  auto3d?: Auto3D;
+  house?: import("./house/geometry").House;
+  v: 1;
+  rev: string;
+  floors: Floor[];
+  pins: Record<string, Pin>;
+};
 export type MapScene = {
   id: number;
   title: string;
@@ -88,7 +110,31 @@ export function readPlan(value: unknown, scenes: readonly MapScene[]): Plan | nu
       return null;
     pins[scene.id] = { x: pin.x, y: pin.y, floor: pin.floor, offset: pin.offset };
   }
-  return { v: 1, rev: p.rev, floors, pins, ...(p.house && typeof p.house === "object" ? { house: p.house } : {}) };
+  const a = p.auto3d;
+  if (
+    a !== undefined &&
+    (!a ||
+      a.v !== 1 ||
+      typeof a.enabled !== "boolean" ||
+      typeof a.client !== "boolean" ||
+      typeof a.owner !== "string" ||
+      typeof a.stamp !== "string" ||
+      typeof a.key !== "string" ||
+      (a.key !== "" && !/^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/.test(a.key)) ||
+      (a.unavailable !== undefined && typeof a.unavailable !== "boolean") ||
+      ![a.rooms, a.used, a.separate, a.detail, a.ai ?? 0, a.stereo ?? 0].every(
+        n => Number.isSafeInteger(n) && n >= 0,
+      ))
+  )
+    return null;
+  return {
+    v: 1,
+    rev: p.rev,
+    floors,
+    pins,
+    ...(a ? { auto3d: a } : {}),
+    ...(p.house && typeof p.house === "object" ? { house: p.house } : {}),
+  };
 }
 
 export function bearing(a: { x: number; y: number }, b: { x: number; y: number }, ratio: number) {
