@@ -2,6 +2,7 @@ import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import {
   Box,
   Camera,
+  ScanSearch,
   ChevronDown,
   Grid2X2,
   PanelTop,
@@ -226,9 +227,16 @@ export function House({
   const [photos, setPhotos] = useState(
     () => editor || !(navigator as Navigator & { connection?: { saveData?: boolean } }).connection?.saveData,
   );
+  const [inspect, setInspect] = useState(false);
+  const [selected, select] = useState<number | null | undefined>();
+  const photoCanvas = useRef<HTMLCanvasElement>(null);
+  const inspecting = useRef(false);
+  // Previously baked atlases do not have a projection from one source camera.
+  const available = !!detail && photos && visible.some(l => l.rooms.some(r => !atlases?.[r.scene]));
   const [short, setShort] = useState(false);
   const [status, report] = useState("");
   const [failed, setFailed] = useState(false);
+  const examining = inspect && available && !failed;
   const host = useRef<HTMLDivElement>(null),
     wrap = useRef<HTMLDivElement>(null);
 
@@ -282,6 +290,13 @@ export function House({
     api.current?.setPhotos(photos);
   }, [photos]);
   useLayoutEffect(() => {
+    const model = api.current;
+    inspecting.current = examining;
+    select(undefined);
+    if (examining && photoCanvas.current) model?.inspect({ canvas: photoCanvas.current, result: select });
+    return () => model?.inspect();
+  }, [examining, visible, active, plan, scenes, failed, options.length, test, detail, partners, atlases]);
+  useLayoutEffect(() => {
     api.current?.cutaway(short);
   }, [short]);
   useEffect(() => {
@@ -293,7 +308,8 @@ export function House({
       if (e.key === "Escape") {
         e.preventDefault();
         e.stopImmediatePropagation();
-        callbacks.current.close();
+        if (inspecting.current) setInspect(false);
+        else callbacks.current.close();
         return;
       }
       if (e.key === "Tab") {
@@ -348,7 +364,14 @@ export function House({
         <Box size={20} />
         <strong>Dollhouse 3D</strong>
         <label className="ah-select">
-          <select aria-label="Kati në 3D" value={level} onChange={e => setLevel(e.target.value)}>
+          <select
+            aria-label="Kati në 3D"
+            value={level}
+            onChange={e => {
+              setInspect(false);
+              setLevel(e.target.value);
+            }}
+          >
             {levels.length > 1 && !levels.some(l => l.split) && <option value="">Të gjitha katet</option>}
             {levels.map(l => (
               <option key={l.value} value={l.value}>
@@ -408,7 +431,27 @@ export function House({
                 <Minus size={18} />
               </button>
             </div>
-            {status && (
+            {examining && (
+              <>
+                <div className="ah-detail" hidden={selected == null}>
+                  <canvas ref={photoCanvas} aria-label="Detaj nga panorama 360°" role="img" />
+                  <div>
+                    <span>Foto 360° · Skena {scenes.findIndex(s => s.id === selected) + 1}</span>
+                    <button type="button" aria-label="Mbyll detajet" onClick={() => setInspect(false)}>
+                      <X size={18} />
+                    </button>
+                  </div>
+                </div>
+                {selected == null && (
+                  <span className="ah-info" role="status">
+                    {selected === null
+                      ? "Fotoja nuk është gati. Provo përsëri ose zgjidh një dhomë tjetër."
+                      : "Prek një objekt për ta parë në foton 360°."}
+                  </span>
+                )}
+              </>
+            )}
+            {status && !examining && (
               <span role="status" className="ah-info">
                 {status}
               </span>
@@ -441,7 +484,22 @@ export function House({
           </select>
           <ChevronDown size={14} />
         </label>
-        <small>Rrotullo me tërheqje · Prek dhomën për të hyrë</small>
+        <small>
+          {examining ? "Prek një objekt · Esc për të dalë" : "Rrotullo me tërheqje · Prek dhomën për të hyrë"}
+        </small>
+        {usable && available && (
+          <button
+            className="ah-switch"
+            type="button"
+            title="Detaje nga fotoja 360°"
+            aria-label="Detaje nga fotoja 360°"
+            aria-pressed={examining}
+            onClick={() => setInspect(v => !v)}
+          >
+            <ScanSearch size={17} />
+            <span>Detaje</span>
+          </button>
+        )}
         {usable && (
           <button
             type="button"
@@ -449,7 +507,10 @@ export function House({
             aria-pressed={photos}
             aria-label="Fotot 360°"
             title="Fotot 360°"
-            onClick={() => setPhotos(!photos)}
+            onClick={() => {
+              setInspect(false);
+              setPhotos(!photos);
+            }}
           >
             <Camera size={17} />
             <span>Foto</span>
@@ -460,6 +521,7 @@ export function House({
           aria-label="Kati aktual"
           title="Kati aktual"
           onClick={() => {
+            setInspect(false);
             setLevel(current);
             api.current?.reset();
           }}

@@ -125,7 +125,7 @@
   min-height: 0;
   overflow: hidden;
 }
-.ah-stage canvas {
+.ah-stage > canvas {
   width: 100%;
   height: 100%;
   position: absolute;
@@ -134,7 +134,7 @@
   cursor: grab;
   display: block;
 }
-.ah-stage canvas:active {
+.ah-stage > canvas:active {
   cursor: grabbing;
 }
 .ah-axis {
@@ -173,7 +173,7 @@
   pointer-events: none;
   max-width: calc(100% - 74px);
 }
-@container (max-width:860px) {
+@container (max-width:1040px) {
   .ah-shell footer small {
     display: none;
   }
@@ -222,5 +222,60 @@
     flex-direction: row;
     top: 4px;
     transform: none;
+  }
+}
+
+.ah-shell .ah-detail {
+  position: absolute;
+  left: max(12px, env(safe-area-inset-left));
+  bottom: 12px;
+  width: min(420px, calc(100% - 84px), 55cqh, 64cqw);
+  background: #101920fa;
+  color: #fafafa;
+  box-shadow: 0 6px 30px #0007;
+  border-radius: 14px;
+  overflow: hidden;
+  border: 1px solid #ffffff40;
+  z-index: 2;
+}
+.ah-shell .ah-detail canvas {
+  display: block;
+  width: 100%;
+  height: auto;
+  aspect-ratio: 3/2;
+}
+.ah-shell .ah-detail div {
+  display: flex;
+  gap: 6px;
+  justify-content: space-between;
+  align-items: center;
+  padding: 4px 5px 4px 12px;
+  font-size: 12px;
+}
+.ah-shell .ah-detail button {
+  min-width: 32px;
+  height: 32px;
+  border-radius: 9px;
+}
+.ah-shell .ah-detail span {
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+@container (max-height:400px) {
+  .ah-shell .ah-detail {
+    width: min(56cqh, 40cqw);
+    bottom: 4px;
+  }
+  .ah-shell .ah-detail div {
+    position: absolute;
+    top: 0;
+    right: 0;
+  }
+  .ah-shell .ah-detail span {
+    display: none;
+  }
+  .ah-shell .ah-detail button {
+    background: #101920bf;
   }
 }

@@ -17,16 +17,8 @@ import {
 import { fitPair, connectConfirmed, sharedOutline, type Capture } from "./roomFit";
 type Group = { source: View; views: Capture[]; x: number; z: number; angle: number; index: number };
 type Edge = { a: Group; b: Group; from: Capture; to: Capture; axis: number; reverse: number; weight: number };
-export type LayoutInput = {
-  r2?: boolean;
-  roomSets?: number[][];
-  floors: string[];
-  pins: Plan["pins"];
-  links: Link[];
-};
+export type LayoutInput = { roomSets?: number[][]; floors: string[]; pins: Plan["pins"]; links: Link[] };
 export type Model = {
-  atlases?: Record<string, import("./atlas").Atlas>;
-  sources?: { originals: number; tiled: number };
   v: 1;
   levels: Level[];
   pins: Plan["pins"];
@@ -91,28 +83,7 @@ function group(views: View[], cfg: LayoutInput, tick: (i: number) => void) {
       if (error > 39 && !hotspot && gap > 2) continue;
       const matches = correspondences(t, v);
       const direct = pair(t, v, matches);
-      let m = direct ?? fitPair(t, v, matches, cfg.links);
-      // At the second scale, inspect new small details only when the
-      // calibrated overview could not establish a common reference.
-      if (!m && t.fine && v.fine) {
-        const more = correspondences({ ...t, features: t.fine }, { ...v, features: v.fine });
-        m =
-          fitPair(t, v, more, cfg.links) ??
-          fitPair(
-            t,
-            v,
-            [
-              ...matches,
-              ...more.filter(
-                n =>
-                  !matches.some(
-                    p => Math.abs(turn(p.a.x - n.a.x)) < 0.022 && Math.abs(p.a.y - n.a.y) < 0.022,
-                  ),
-              ),
-            ],
-            cfg.links,
-          );
-      }
+      const m = direct ?? fitPair(t, v, matches, cfg.links);
 
       if (!m) {
         if (!hotspot && error < 35) {

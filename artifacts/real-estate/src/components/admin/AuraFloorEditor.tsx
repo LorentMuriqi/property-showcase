@@ -26,16 +26,13 @@ import {
   type MapScene,
   type Plan,
 } from "@/lib/auraPlan";
-import { saveTourPlan } from "@/lib/auraPlanStore";
 import { createPortal } from "react-dom";
-import type { Model } from "@/lib/house/assemble";
+import { saveTourPlan } from "@/lib/auraPlanStore";
 import { RoomGroups, cleanRoomSets } from "./RoomGroups";
 import AuraFloorBoard from "@/components/AuraFloorBoard";
+import ModelPreview from "../house/AuraHouseLoader";
 import "./auraFloorEditor.css";
 
-const Review3D = lazy(() => import("../house/AuraHouse").then(m => ({ default: m.House })));
-const regroup = Symbol("regroup");
-type Review = { plan: Plan; model: Model; decide: (all?: boolean) => void };
 const AutoPreview = lazy(() =>
   import("../AutoPlan").catch(() => ({ default: () => <p>Plani nuk u hap. Rifresko faqen.</p> })),
 );
@@ -51,9 +48,9 @@ type XY = { x: number; y: number };
 
 // A local invalidation stamp, independent of the saved plan revision.
 // Rebuilding a model must not itself trigger a second build.
-function autoStamp(scenes: MapScene[], plan: Plan, sets: number[][], r2 = !!plan.auto3d?.r2) {
+function autoStamp(scenes: MapScene[], plan: Plan, sets: number[][], prior = false) {
   const source = JSON.stringify([
-    r2 ? "r2.1" : 5,
+    prior ? "r2.1" : 5,
     // Keep existing projects untouched until a rebuild, a scene update,
     // or explicit confirmation of a group.
     ...(sets.length ? [sets] : []),
@@ -245,10 +242,9 @@ export const AuraFloorEditor = memo(function AuraFloorEditor({
               : "";
   const [pending, setPending] = useState<"scan" | "write" | null>(null);
   const [note, setNote] = useState("");
+  const [preview3D, showModel] = useState(false);
   const [preview, showPreview] = useState(false);
-  const [review, setReview] = useState<Review>();
-  const [inspect, inspect3D] = useState(false);
-  type Choice = { r2?: boolean; roomSets?: number[][]; flat: boolean; volume: boolean; force?: boolean };
+  type Choice = { roomSets?: number[][]; flat: boolean; volume: boolean; force?: boolean };
   const [intent, setIntent] = useState<Choice>();
   const [retry, setRetry] = useState<Choice>();
   const [progress, track] = useState({ flat: 0, volume: 0 });
@@ -270,11 +266,21 @@ export const AuraFloorEditor = memo(function AuraFloorEditor({
     [stored, scenes],
   );
   const stamp = useMemo(() => (stored ? autoStamp(scenes, stored, groups) : ""), [scenes, stored, groups]);
+  // Keep an already published atlas readable until the owner requests a
+  // rebuild. Opening the editor must never replace a model or the 2D plan.
+  const prior = useMemo(
+    () => (stored && auto?.r2 ? autoStamp(scenes, stored, groups, true) : null),
+    [stored, auto, scenes, groups],
+  );
   const started = useRef("");
   const latest = useRef(stamp);
   latest.current = stamp;
-  const staleMap = !!(flat && (sheet?.stamp !== stamp || (!!scenes.length && !sheet.data)));
-  const staleModel = volume && (auto?.stamp !== stamp || (!!scenes.length && !auto?.key));
+  const staleMap = !!(
+    flat &&
+    ((sheet?.stamp !== stamp && sheet?.stamp !== prior) || (!!scenes.length && !sheet.data))
+  );
+  const staleModel =
+    volume && ((auto?.stamp !== stamp && auto?.stamp !== prior) || (!!scenes.length && !auto?.key));
   const blocked = !!draft || saving || !stored || !!legacy;
   useEffect(
     () => () => {
@@ -310,84 +316,49 @@ export const AuraFloorEditor = memo(function AuraFloorEditor({
       );
       try {
         const { buildAuto } = await import("@/lib/house/autoBuild");
-        const r2 = choice.r2 ?? !!stored.auto3d?.r2;
-        for (;;) {
-          const sets = choice.roomSets ? cleanRoomSets(stored, scenes, choice.roomSets) : groups;
-          const next = await buildAuto(
-            {
-              memo: memo.current,
-              scenes,
-              client,
-              owner,
-              plan: stored,
-              stamp: autoStamp(scenes, stored, sets, r2),
-              r2,
-              review:
-                r2 && (choice.force || choice.roomSets != null)
-                  ? (plan, model) =>
-                      new Promise<void>((resolve, reject) => {
-                        const signal = ctl.signal;
-                        const cancel = () => {
-                          setReview(undefined);
-                          inspect3D(false);
-                          reject(new DOMException("Anuluar", "AbortError"));
-                        };
-                        if (signal.aborted) return cancel();
-                        signal.addEventListener("abort", cancel, { once: true });
-                        setReview({
-                          plan,
-                          model,
-                          decide: (all = false) => {
-                            signal.removeEventListener("abort", cancel);
-                            setReview(undefined);
-                            inspect3D(false);
-                            if (all) reject(regroup);
-                            else resolve();
-                          },
-                        });
-                      })
-                  : undefined,
-              roomSets: sets,
-              enable: choice.volume,
-              map: choice.flat,
-              force: choice.force,
-              progress: v => {
-                if (task.current !== ctl || ctl.signal.aborted) return;
-                track(prev => ({
-                  flat: Math.max(prev.flat, v.flat),
-                  volume: Math.max(prev.volume, v.volume),
-                }));
-              },
+        const sets = choice.roomSets ? cleanRoomSets(stored, scenes, choice.roomSets) : groups;
+        const reuseSaved =
+          !choice.force &&
+          !choice.roomSets &&
+          prior &&
+          stored.auto3d?.stamp === prior &&
+          stored.auto3d.key &&
+          !stored.auto3d.unavailable &&
+          (!choice.flat || (!!stored.auto3d.sheet?.data && stored.auto3d.sheet.stamp === prior));
+        const next = await buildAuto(
+          {
+            memo: memo.current,
+            scenes,
+            client,
+            owner,
+            plan: stored,
+            stamp: reuseSaved && prior ? prior : autoStamp(scenes, stored, sets),
+            roomSets: sets,
+            enable: choice.volume,
+            map: choice.flat,
+            force: choice.force,
+            progress: v => {
+              if (task.current !== ctl || ctl.signal.aborted) return;
+              track(prev => ({ flat: Math.max(prev.flat, v.flat), volume: Math.max(prev.volume, v.volume) }));
             },
-            ctl.signal,
-            msg => {
-              if (!ctl.signal.aborted && task.current === ctl) setNote(msg);
-            },
-            () => {
-              if (ctl.signal.aborted || latest.current !== stamp)
-                throw new DOMException("Anuluar", "AbortError");
-              setPending("write");
-              setNote("Po ruaj ndryshimet…");
-            },
-          ).catch(e => {
-            if (e === regroup) return null;
-            throw e;
-          });
-          if (task.current !== ctl) return;
-          if (!next) {
-            choice = { ...choice, r2: true, roomSets: [scenes.map(s => s.id)], force: false };
-            resume.current = choice;
-            setIntent(choice);
-            track({ flat: 0, volume: 0 });
-            continue;
-          }
-          halted.current = "";
-          resume.current = null;
-          onSaved(next);
-          if (!choice.flat) showPreview(false);
-          setNote("");
-          break;
-        }
+          },
+          ctl.signal,
+          msg => {
+            if (!ctl.signal.aborted && task.current === ctl) setNote(msg);
+          },
+          () => {
+            if (ctl.signal.aborted || latest.current !== stamp)
+              throw new DOMException("Anuluar", "AbortError");
+            setPending("write");
+            setNote("Po ruaj ndryshimet…");
+          },
+        );
+        if (task.current !== ctl) return;
+        halted.current = "";
+        resume.current = null;
+        onSaved(next);
+        if (!choice.flat) showPreview(false);
+        setNote("");
       } catch (e) {
         if (task.current !== ctl) return;
         if (!ctl.signal.aborted || latest.current === stamp) {
@@ -410,7 +381,7 @@ export const AuraFloorEditor = memo(function AuraFloorEditor({
         }
       }
     },
-    [scenes, client, owner, stored, stamp, saving, draft, legacy, onSaved, groups],
+    [scenes, client, owner, stored, stamp, prior, saving, draft, legacy, onSaved, groups],
   );
   useEffect(() => {
     if (blocked || pending || halted.current === stamp || (!resume.current && !staleMap && !staleModel))
@@ -551,14 +522,11 @@ export const AuraFloorEditor = memo(function AuraFloorEditor({
               !!scenes.length &&
               (retry.force || retry.roomSets !== undefined || !ready || !live);
             const pct = building || interrupted ? Math.min(99, progress[id]) : live && ready ? 100 : null;
-            const progressText =
-              review && building
-                ? "Në pritje të miratimit"
-                : interrupted
-                  ? "Pa ruajtur"
-                  : pct === 100
-                    ? "Përfunduar"
-                    : "Mbeten " + (100 - (pct ?? 0)) + "%";
+            const progressText = interrupted
+              ? "Pa ruajtur"
+              : pct === 100
+                ? "Përfunduar"
+                : "Mbeten " + (100 - (pct ?? 0)) + "%";
             return (
               <div
                 key={id}
@@ -580,7 +548,7 @@ export const AuraFloorEditor = memo(function AuraFloorEditor({
                     disabled={locked}
                     onClick={() => void change()}
                   >
-                    {review && building ? "Gati" : building ? "Në punë" : live ? "Aktiv" : "Joaktiv"}
+                    {building ? "Në punë" : live ? "Aktiv" : "Joaktiv"}
                     <span aria-hidden="true" />
                   </button>
                 </div>
@@ -604,21 +572,19 @@ export const AuraFloorEditor = memo(function AuraFloorEditor({
                   </div>
                 )}
                 <p className="text-muted-foreground">
-                  {review && building
-                    ? "Parapamja është gati. Ende pa ruajtur."
-                    : interrupted
-                      ? live && ready
-                        ? "Versioni i mëparshëm mbetet aktiv."
-                        : "Krijimi nuk përfundoi."
-                      : building
-                        ? pending === "write"
-                          ? "Në pritje të konfirmimit…"
-                          : id === "flat" && pct != null && pct >= 97
-                            ? "Konturet janë gati. Në pritje të ruajtjes."
-                            : id === "volume" && pct != null && pct >= 74
-                              ? "Po ndërtoj sipërfaqet 3D…"
-                              : "Po analizoj panoramat…"
-                        : status}
+                  {interrupted
+                    ? live && ready
+                      ? "Versioni i mëparshëm mbetet aktiv."
+                      : "Krijimi nuk përfundoi."
+                    : building
+                      ? pending === "write"
+                        ? "Në pritje të konfirmimit…"
+                        : id === "flat" && pct != null && pct >= 97
+                          ? "Konturet janë gati. Në pritje të ruajtjes."
+                          : id === "volume" && pct != null && pct >= 74
+                            ? "Po ndërtoj sipërfaqet 3D…"
+                            : "Po analizoj panoramat…"
+                      : status}
                 </p>
               </div>
             );
@@ -637,18 +603,6 @@ export const AuraFloorEditor = memo(function AuraFloorEditor({
                       : idle
                     : "Aktivizo një pamje ose krijoji të dyja me një analizë.")}
           </div>
-          {review && (
-            <>
-              <button className="ap-btn" type="button" onClick={() => inspect3D(true)}>
-                <Box size={15} />
-                Shiko 3D
-              </button>
-              <button className="ap-btn ap-gold" type="button" onClick={() => review.decide()}>
-                <Check size={15} />
-                Ruaj 2D + 3D
-              </button>
-            </>
-          )}
           {pending === "scan" && (
             <button
               className="ap-btn"
@@ -679,6 +633,11 @@ export const AuraFloorEditor = memo(function AuraFloorEditor({
               {preview ? "Mbyll pamjen 2D" : "Shiko planin 2D"}
             </button>
           )}
+          {!pending && volume && !!auto?.key && !!scenes.length && !staleModel && (
+            <button type="button" className="ap-btn" disabled={blocked} onClick={() => showModel(true)}>
+              <Box size={15} /> Shiko 3D
+            </button>
+          )}
           {!pending && (!enabledFlat || !volume) && (
             <button
               className="ap-btn ap-gold"
@@ -695,91 +654,32 @@ export const AuraFloorEditor = memo(function AuraFloorEditor({
               className="ap-btn"
               disabled={blocked}
               title="Analizo fotot përsëri edhe kur linku është i njëjtë"
-              onClick={() => void run({ flat: enabledFlat, volume, force: true, r2: false })}
+              onClick={() => void run({ flat: enabledFlat, volume, force: true })}
             >
               <RefreshCw size={14} />
-              {auto?.r2 ? "Rindërto standard" : "Rindërto"}
+              {auto?.r2 && volume ? "Rindërto automatikisht" : "Rindërto"}
             </button>
           )}
         </div>
-        {scenes.length > 0 && !pending && (
-          <div className="ap-run" style={{ borderTop: "1px solid #8883", paddingTop: 12 }}>
-            <div className="ap-info">
-              <strong>Panoramat nga R2</strong>
-              <div>
-                {auto?.r2 && (enabledFlat || volume)
-                  ? auto.r2.originals + " origjinale · " + auto.r2.tiled + " nga tiles · 1536 × 768 px"
-                  : "Lexon origjinalet ose bashkon tiles. Përpunimi mund të zgjasë dhe të shkarkojë më shumë të dhëna. Kontrollo pamjet para ruajtjes."}
-              </div>
-            </div>
-            <button
-              type="button"
-              className="ap-btn ap-gold"
-              disabled={blocked}
-              onClick={() => void run({ r2: true, flat: true, volume: true, force: true })}
-            >
-              <Layers size={15} />
-              2D + 3D nga R2
-            </button>
-          </div>
-        )}
-        {review && (
-          <div className="ap-info">
-            <strong>
-              Parapamje · {review.model.used}/{scenes.length} panorama · {label(review.plan.auto3d!.rooms)}
-            </strong>
-            <div>
-              {review.model.sources?.originals} origjinale · {review.model.sources?.tiled} nga tiles. Përmasat
-              dhe mobiliet janë të përafërta. Ruajtja aktivizon të dyja pamjet dhe zëvendëson versionin
-              automatik të mëparshëm.
-            </div>
-            {!!review.model.approximate?.length && (
-              <p>
-                {review.model.approximate.length} pika kanë pozicion të përafërt. Ato nuk përdoren për
-                teksturimin.
-              </p>
-            )}
-            {review.plan.auto3d!.rooms > 1 && review.model.levels.length === 1 && (
-              <div className="ap-run" style={{ marginTop: 8 }}>
-                <span>Nëse të gjitha pikat janë në të njëjtën dhomë, bashkoji dhe kontrollo përsëri.</span>
-                <button className="ap-btn" type="button" onClick={() => review.decide(true)}>
-                  Bashko në 1 dhomë
-                </button>
-              </div>
-            )}
-          </div>
-        )}
       </div>
-      {review && (
-        <Suspense fallback={<p>Po hapet parapamja…</p>}>
-          {review.plan.auto3d?.sheet?.enabled && (
-            <AutoPreview key={review.plan.rev} plan={review.plan} active={null} scenes={scenes} editor />
-          )}
-          {inspect &&
-            createPortal(
-              <div style={{ position: "fixed", inset: 0, zIndex: 2147483600 }}>
-                <Review3D
-                  plan={{
-                    ...review.plan,
-                    auto3d: undefined,
-                    pins: review.model.pins,
-                    house: { v: 1, enabled: true, levels: review.model.levels },
-                  }}
-                  scenes={scenes}
-                  active={scenes[0]?.id ?? 0}
-                  editor
-                  sections={review.model.sections}
-                  partners={review.model.partners}
-                  detail={review.model.detail}
-                  atlases={review.model.atlases}
-                  close={() => inspect3D(false)}
-                  go={() => inspect3D(false)}
-                />
-              </div>,
-              document.body,
-            )}
-        </Suspense>
-      )}
+      {preview3D &&
+        stored &&
+        volume &&
+        auto?.key &&
+        scenes.length > 0 &&
+        createPortal(
+          <div style={{ position: "fixed", inset: 0, zIndex: 10000 }}>
+            <ModelPreview
+              plan={stored}
+              scenes={scenes}
+              active={scenes[0].id}
+              editor
+              close={() => showModel(false)}
+              go={() => showModel(false)}
+            />
+          </div>,
+          document.body,
+        )}
       {stored && !draft && scenes.length > 1 && (volume || enabledFlat) && (
         <RoomGroups
           key={stored.rev}
@@ -790,7 +690,7 @@ export const AuraFloorEditor = memo(function AuraFloorEditor({
           change={roomSets => void run({ flat: enabledFlat, volume, roomSets })}
         />
       )}
-      {!review && preview && enabledFlat && sheet?.data && stored && (
+      {preview && enabledFlat && sheet?.data && stored && (
         <Suspense fallback={<p>Po hapet plani…</p>}>
           <AutoPreview key={stored.rev} plan={stored} active={null} scenes={scenes} editor />
         </Suspense>

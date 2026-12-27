@@ -1,7 +1,6 @@
 import type { MapScene, Plan, Auto3D } from "../auraPlan";
 import { packDrawing } from "./planDrawing";
 import type { Model, LayoutInput } from "./assemble";
-import { r2Panorama, scanWidth, type InputKind } from "./r2Panorama";
 import { panorama } from "./media";
 import { supabase } from "../supabase";
 
@@ -9,8 +8,6 @@ import type { Patches } from "./inference";
 export type Memo = Map<string, Patches>;
 export type Progress = { flat: number; volume: number };
 export type BuildParams = {
-  r2?: boolean;
-  review?: (next: Plan, model: Model) => Promise<void>;
   roomSets: number[][];
   map?: boolean;
   force?: boolean;
@@ -42,9 +39,7 @@ function uuid() {
 async function analyse(p: BuildParams, signal: AbortSignal, report: Report): Promise<Model> {
   const { plan, scenes } = p;
   const count = scenes.length;
-  const sources = new Map<number, InputKind>();
   const cfg: LayoutInput = {
-    r2: p.r2,
     roomSets: p.roomSets,
     floors: plan.floors.map(f => f.id),
     pins: plan.pins,
@@ -157,17 +152,8 @@ async function analyse(p: BuildParams, signal: AbortSignal, report: Report): Pro
   }
   async function read(scene: MapScene, refill = false) {
     check(signal);
-    const width = p.r2 ? scanWidth : 768;
-    let canvas: HTMLCanvasElement;
-    if (p.r2) {
-      const input = await r2Panorama(scene, signal, !!p.force && !refill, sources.get(scene.id));
-      sources.set(scene.id, input.kind);
-      canvas = input.canvas;
-      if (!refill) {
-        current += input.kind === "tiles" ? " · Tiles të bashkuara" : " · Origjinali";
-        report(current);
-      }
-    } else canvas = await panorama(scene, width, signal, false, !!p.force && !refill);
+    const width = 768,
+      canvas = await panorama(scene, width, signal, false, !!p.force && !refill);
     check(signal);
     if (!refill) photo(0.1);
     const pixels = canvas.getContext("2d")!.getImageData(0, 0, width, width / 2).data;
@@ -178,7 +164,7 @@ async function analyse(p: BuildParams, signal: AbortSignal, report: Report): Pro
       h1 = Math.imul(33, h1) ^ (pixels[i] + (pixels[i + 1] << 8));
       h2 = Math.imul(65599, h2) ^ pixels[i + 2];
     }
-    const key = [h1, h2, width, engine.size].join("/");
+    const key = [h1, h2, engine.size].join("/");
     const result = await request<{ accepted: boolean; prediction?: Patches }>(
       {
         type: refill ? "refill" : "scan",
@@ -205,7 +191,7 @@ async function analyse(p: BuildParams, signal: AbortSignal, report: Report): Pro
       try {
         const r = await read(s);
 
-        if (!r.accepted && (p.r2 || grouped.has(s.id)))
+        if (!r.accepted && grouped.has(s.id))
           throw Error(
             "Analiza e pikës " +
               (i + 1) +
@@ -216,12 +202,6 @@ async function analyse(p: BuildParams, signal: AbortSignal, report: Report): Pro
       } catch (e) {
         check(signal);
         if (e instanceof Error && e.message.startsWith("Analiza")) throw e;
-        if (p.r2)
-          throw Error(
-            "Nuk u lexua panorama " +
-              (i + 1) +
-              " nga R2. Kontrollo origjinalin 2:1 ose manifestin dhe të gjitha tiles, si dhe CORS. Versioni i ruajtur nuk ndryshoi.",
-          );
         throw Error("Skena " + (i + 1) + " nuk u lexua. Kontrollo foton 360° 2:1, preview.webp dhe CORS.");
       }
     }
@@ -245,33 +225,9 @@ async function analyse(p: BuildParams, signal: AbortSignal, report: Report): Pro
           if (attempt === 2) throw Error("Nuk u lexuan të gjitha pamjet për thellësinë.");
           for (const id of missing) await read(byId.get(id)!, true);
         }
-        if (p.r2) {
-          current = "Po përgatis sipërfaqet 3D · " + (i + 1) + "/" + jobs.length;
-          report(current);
-          let ready = false;
-          for (let attempt = 0; attempt <= count; attempt++) {
-            const result = await request<{ missing?: number }>({ type: "paint", a });
-            if (result.missing == null) {
-              ready = true;
-              break;
-            }
-            const scene = byId.get(result.missing);
-            if (!scene) break;
-            await read(scene, true);
-          }
-          if (!ready) throw Error("Mungojnë pamjet e dhomës " + (i + 1) + ".");
-        }
         depthStep(1);
       }
     const model = await request<Model>({ type: "done" });
-    if (p.r2) {
-      if (model.used !== count || sources.size !== count || scenes.some(s => !model.pins[s.id]))
-        throw Error("Nuk u pozicionuan të gjitha panoramat. Kontrollo lidhjet ose grupimin e dhomave.");
-      if (p.enable && model.levels.some(l => l.rooms.some(r => !model.atlases?.[r.scene])))
-        throw Error("Mungojnë sipërfaqet për një dhomë.");
-      const originals = [...sources.values()].filter(t => t === "original").length;
-      model.sources = { originals, tiled: count - originals };
-    }
     for (const ids of p.roomSets) {
       if (ids.some(id => !model.pins[id]))
         throw Error("Nuk u vendosën të gjitha pikat e dhomës. Ruajtja u ndal.");
@@ -341,7 +297,7 @@ export async function buildAuto(p: BuildParams, signal: AbortSignal, report: Rep
       );
     if (needVolume) {
       model = layout;
-      if (!p.r2 && !old?.r2 && old?.key && old.detail && !Object.keys(model.detail).length)
+      if (!old?.r2 && old?.key && old.detail && !Object.keys(model.detail).length)
         throw Error(
           "Nuk u verifikua thellësia e mjaftueshme për përditësimin. Modeli i ruajtur nuk ndryshoi.",
         );
@@ -367,9 +323,7 @@ export async function buildAuto(p: BuildParams, signal: AbortSignal, report: Rep
         key: uuid(),
         rooms: model.levels.reduce((n, l) => n + l.rooms.length, 0),
         used: model.used,
-        detail: model.atlases
-          ? Object.keys(model.atlases).length
-          : Object.keys(model.detail).length - Object.keys(model.partners).length,
+        detail: Object.keys(model.detail).length - Object.keys(model.partners).length,
         separate: model.separate,
         ai: model.ai,
         stereo: model.stereo,
@@ -378,8 +332,6 @@ export async function buildAuto(p: BuildParams, signal: AbortSignal, report: Rep
     : old && hasPhotos
       ? { ...old, enabled: enable }
       : blank;
-  if (p.r2 && hasPhotos && layout?.sources) auto3d.r2 = layout.sources;
-  else if (!p.r2 || !hasPhotos) delete auto3d.r2;
   if (p.roomSets.length) auto3d.roomSets = p.roomSets;
   else delete auto3d.roomSets;
   if (layout) auto3d.approximate = layout.approximate?.length ?? 0;
@@ -400,11 +352,6 @@ export async function buildAuto(p: BuildParams, signal: AbortSignal, report: Rep
   const next: Plan = { ...plan, auto3d, rev };
   check(signal);
   p.progress?.({ flat: 99, volume: 99 });
-  if (p.review && model) {
-    report("Kontrollo planin dhe modelin para ruajtjes.");
-    await p.review(next, model);
-    check(signal);
-  }
   // Preserve revision checking even while an image import or another editor
   // changes the same tour. Cancellation is allowed up to the atomic write.
   beforeSave();

@@ -86,6 +86,12 @@ export function AuraTourTools({ scenes, data, active, viewer, busy, baseUrl, go,
       e.preventDefault();
       close();
     };
+    // The loaded 3D viewer handles Escape on window first (e.g. the photo
+    // inspector). Keep the loader dismissible while its code is in flight.
+    if (panel === "3d") {
+      document.addEventListener("keydown", key, true);
+      return () => document.removeEventListener("keydown", key, true);
+    }
     window.addEventListener("keydown", key, true);
     return () => window.removeEventListener("keydown", key, true);
   }, [panel]);
