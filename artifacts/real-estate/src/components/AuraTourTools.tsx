@@ -17,6 +17,15 @@ import { initialPlan, readPlan, shareAddress, type MapScene } from "@/lib/auraPl
 import HouseLoader from "./house/AuraHouseLoader";
 import "./auraTourTools.css";
 
+const AutoPlan = lazy(() =>
+  import("./AutoPlan").catch(() => ({
+    default: ({ close }: { close?: () => void }) => (
+      <button type="button" onClick={close}>
+        Plani nuk u hap · Mbyll
+      </button>
+    ),
+  })),
+);
 // Only download the interactive board when the visitor asks for it.
 const Board = lazy(() =>
   import("./AuraFloorBoard").catch(() => ({
@@ -45,6 +54,9 @@ export function AuraTourTools({ scenes, data, active, viewer, busy, baseUrl, go,
   }, [plan]);
   const current = plan.pins[active]?.floor;
   const [panel, setPanel] = useState<"map" | "share" | "3d" | null>(null);
+  const sheet = plan.auto3d?.sheet;
+  const automatic = !!(sheet?.enabled && sheet.data && scenes.length);
+  const [original, setOriginal] = useState(false);
   const [large, setLarge] = useState(false);
   const [level, setLevel] = useState<string>();
   const floor = levels.find(f => f.id === level) ?? levels.find(f => f.id === current) ?? levels[0];
@@ -119,16 +131,18 @@ export function AuraTourTools({ scenes, data, active, viewer, busy, baseUrl, go,
     setLarge(false);
     if (id !== active) void go(id);
   };
-  const available = plan.auto3d
-    ? plan.auto3d.enabled && !!plan.auto3d.key && scenes.length > 0
-    : plan.house?.v === 1 &&
-      plan.house.enabled === true &&
-      Array.isArray(plan.house.levels) &&
-      plan.house.levels.some(
-        l => l && Array.isArray(l.rooms) && l.rooms.some(r => r && plan.pins[r.scene]?.floor === l.floor),
-      );
+  const available =
+    plan.auto3d && !plan.auto3d.legacyHouse
+      ? plan.auto3d.enabled && !!plan.auto3d.key && scenes.length > 0
+      : plan.house?.v === 1 &&
+        plan.house.enabled === true &&
+        Array.isArray(plan.house.levels) &&
+        plan.house.levels.some(
+          l => l && Array.isArray(l.rooms) && l.rooms.some(r => r && plan.pins[r.scene]?.floor === l.floor),
+        );
   const showing3d = panel === "3d" && available;
-  const shown = panel === "map" && floor;
+  const vector = automatic && (!original || !floor);
+  const shown = panel === "map" && (!!floor || vector);
   return (
     <div
       className={"aura-tools" + (showing3d ? " aura-house-open" : "")}
@@ -165,7 +179,7 @@ export function AuraTourTools({ scenes, data, active, viewer, busy, baseUrl, go,
             <Box size={19} />
           </button>
         )}
-        {!!levels.length && (
+        {(!!levels.length || automatic) && (
           <button
             type="button"
             className="aura-tool"
@@ -179,6 +193,7 @@ export function AuraTourTools({ scenes, data, active, viewer, busy, baseUrl, go,
               }
               trigger.current = e.currentTarget;
               setLevel(current);
+              setOriginal(false);
               setPanel("map");
               setLarge(false);
             }}
@@ -200,7 +215,33 @@ export function AuraTourTools({ scenes, data, active, viewer, busy, baseUrl, go,
         )}
         {children}
       </div>
-      {shown && (
+      {shown && vector && (
+        <section
+          aria-label="Planimetria interaktive"
+          className={"aura-pop aura-plan-pop au-vector-pop" + (large ? " expanded" : "")}
+        >
+          <Suspense
+            fallback={
+              <div role="status" style={{ margin: "auto" }}>
+                Po hapet plani…
+              </div>
+            }
+          >
+            <AutoPlan
+              plan={plan}
+              scenes={scenes}
+              active={active}
+              viewer={viewer}
+              onSelect={navigate}
+              expanded={large}
+              resize={() => setLarge(!large)}
+              close={close}
+              manual={floor ? () => setOriginal(true) : undefined}
+            />
+          </Suspense>
+        </section>
+      )}
+      {shown && !vector && floor && (
         <section
           aria-label="Planimetria interaktive"
           className={"aura-pop aura-plan-pop" + (large ? " expanded" : "")}
@@ -217,6 +258,16 @@ export function AuraTourTools({ scenes, data, active, viewer, busy, baseUrl, go,
               </select>
               {levels.length > 1 && <ChevronDown size={15} />}
             </label>
+            {automatic && (
+              <button
+                type="button"
+                className="aura-action"
+                style={{ width: 50, fontSize: 12, color: "#f5ca6c" }}
+                onClick={() => setOriginal(false)}
+              >
+                Auto
+              </button>
+            )}
             <button
               type="button"
               className="aura-action"

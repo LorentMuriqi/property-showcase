@@ -16,6 +16,7 @@ import {
   type XY,
 } from "./geometry";
 import type { Plan, MapScene } from "../auraPlan";
+import { openings, type Opening } from "./openings";
 import { loadDepth, panorama } from "./media";
 
 type Input = {
@@ -32,7 +33,16 @@ type Input = {
   report: (info: string) => void;
   fail: () => void;
 };
-type Job = { room: Space; scene: MapScene; depth?: string; group: T.Group; floor: T.Mesh; walls: T.Mesh };
+type Job = {
+  room: Space;
+  scene: MapScene;
+  depth?: string;
+  group: T.Group;
+  floor: T.Mesh;
+  walls: T.Mesh;
+  base: T.Material;
+  material?: T.Material;
+};
 function unpack(room: Space, payload: string) {
   const d = roomDepth(room, 256),
     bytes = atob(payload);
@@ -52,7 +62,27 @@ function triangles(position: number[], indices: number[]) {
   g.computeVertexNormals();
   return g;
 }
-function shell(points: XY[], height: number) {
+function shell(points: XY[], height: number, gaps: Opening[]) {
+  const cut: number[] = [],
+    cutIndices: number[] = [],
+    cap: number[] = [],
+    capIndices: number[] = [];
+  const sill = Math.min(0.56, height * 0.23);
+  const header = Math.min(2.12, height * 0.82);
+  function quad(
+    stream: number[],
+    indices: number[],
+    a: number,
+    b: number,
+    c: number,
+    d: number,
+    lo: number,
+    hi: number,
+  ) {
+    const j = stream.length / 3;
+    stream.push(a, lo, b, c, lo, d, c, hi, d, a, hi, b);
+    indices.push(j, j + 1, j + 2, j, j + 2, j + 3);
+  }
   const p = area(points) > 0 ? points : points.slice().reverse();
   const surface: number[] = [],
     sides: number[] = [],
@@ -65,12 +95,48 @@ function shell(points: XY[], height: number) {
     const [x, z] = p[i],
       [u, v] = p[(i + 1) % p.length];
     surface.push(x, 0, z);
-    const j = 4 * i;
-    sides.push(x, 0, z, u, 0, v, u, height, v, x, height, z);
-    edges.push(j, j + 1, j + 2, j, j + 2, j + 3);
-    low.push(x, -0.19, z, u, -0.19, v, u, 0.009, v, x, 0.009, z);
-    lower.push(j, j + 1, j + 2, j, j + 2, j + 3);
-    trim.push(x, 0.018, z, u, 0.018, v);
+    quad(low, lower, x, z, u, v, -0.19, 0.009);
+    const dx = u - x,
+      dz = v - z,
+      len = Math.hypot(dx, dz);
+    if (len < 0.001) continue;
+    // Project a confirmed shared opening onto both room boundaries. Never
+    // cut the slab. Keep the lintel in the full-height view only.
+    const project = ([a, b]: XY) =>
+      Math.abs(dx * (b - z) - dz * (a - x)) <= 0.005 * len
+        ? ((a - x) * dx + (b - z) * dz) / (len * len)
+        : NaN;
+    const spans = gaps
+      .map(g => {
+        const a = project(g.start),
+          b = project(g.end);
+        return { lo: Math.min(a, b), hi: Math.max(a, b) };
+      })
+      .filter(g => g.lo >= -0.0001 && g.hi <= 1.0001)
+      .sort((a, b) => a.lo - b.lo);
+    const panel = (lo: number, hi: number, door = false) => {
+      if (hi - lo <= 0.00001) return;
+      const a = x + dx * lo,
+        b = z + dz * lo,
+        c = x + dx * hi,
+        d = z + dz * hi;
+      quad(sides, edges, a, b, c, d, door ? header : 0, height);
+      if (door) return;
+      trim.push(a, 0.018, b, c, 0.018, d);
+      quad(cut, cutIndices, a, b, c, d, 0, sill);
+      const j = cap.length / 3,
+        nx = (-0.055 * dz) / len,
+        nz = (0.055 * dx) / len;
+      cap.push(a, sill, b, c, sill, d, c + nx, sill, d + nz, a + nx, sill, b + nz);
+      capIndices.push(j, j + 2, j + 1, j, j + 3, j + 2);
+    };
+    let cursor = 0;
+    for (const { lo, hi } of spans) {
+      panel(cursor, lo);
+      panel(Math.max(cursor, lo), Math.min(1, hi), true);
+      cursor = Math.max(cursor, hi);
+    }
+    panel(cursor, 1);
   }
   for (const [a, b, c] of T.ShapeUtils.triangulateShape(
     p.map(([x, z]) => new T.Vector2(x, z)),
@@ -80,11 +146,24 @@ function shell(points: XY[], height: number) {
     if (dir > 0) index.push(a, c, b);
     else index.push(a, b, c);
   }
+  function wallMesh(points: number[], index: number[]) {
+    const geometry = triangles(points, index);
+    // Baked shading for the architectural view, with no shadow maps.
+    const shades = new Float32Array(points.length);
+    for (let i = 0; i < points.length; i += 3) {
+      const value = points[i + 1] < 0.01 ? 0.66 : 1;
+      shades[i] = shades[i + 1] = shades[i + 2] = value;
+    }
+    geometry.setAttribute("color", new T.BufferAttribute(shades, 3));
+    return geometry;
+  }
   const line = new T.BufferGeometry();
   line.setAttribute("position", new T.Float32BufferAttribute(trim, 3));
   return {
     base: triangles(surface, index),
-    sides: triangles(sides, edges),
+    sides: wallMesh(sides, edges),
+    cut: wallMesh(cut, cutIndices),
+    cap: triangles(cap, capIndices),
     plinth: triangles(low, lower),
     trim: line,
   };
@@ -399,10 +478,28 @@ export function renderHouse(input: Input) {
     light.position.set(-5, 10, 7);
     scene.add(light, new T.HemisphereLight(0xfff9f0, 0xc0d6ef, 1.66));
     const slab = keep(new T.MeshLambertMaterial({ color: 0x5e5850, side: T.DoubleSide }));
-    const white = keep(new T.MeshLambertMaterial({ color: 0xeee7da }));
+    const white = keep(new T.MeshLambertMaterial({ color: 0xeee7da, vertexColors: true }));
     const gold = keep(new T.LineBasicMaterial({ color: 0x665a48 }));
+    const rim = keep(new T.MeshBasicMaterial({ color: 0x41525a, side: T.DoubleSide }));
+    const slices: { walls: T.Mesh; full: T.BufferGeometry; cut: T.BufferGeometry; top: T.Mesh }[] = [];
+    const details: T.Mesh[] = [];
+    let photos = input.photos,
+      started = false,
+      short = false;
+    let resume: (() => void) | undefined;
+    const waitForPhotos = () =>
+      new Promise<void>(resolve => {
+        if (photos || signal.aborted) return resolve();
+        resume = () => {
+          signal.removeEventListener("abort", resume!);
+          resume = undefined;
+          resolve();
+        };
+        signal.addEventListener("abort", resume, { once: true });
+      });
     let levelY = 0;
     for (const l of levels) {
+      const doors = input.detail ? openings(l, plan, scenes) : [];
       const group = new T.Group();
       group.position.y = levelY;
       scene.add(group);
@@ -413,24 +510,30 @@ export function renderHouse(input: Input) {
         const shape = shell(
           room.polygon.map(p => metric(p, l)),
           l.height,
+          doors.filter(o => o.a === room.scene || o.b === room.scene),
         );
         Object.values(shape).forEach(keep);
+        const pin = plan.pins[active];
+        const highlighted = pin?.floor === l.floor && covers(room.polygon, pin.x, pin.y);
         const base = keep(
           new T.MeshLambertMaterial({
-            color:
-              room.scene === active ? 0xf2cf91 : [0xe6d9bf, 0xd6c7af, 0xe4dfd4, 0xc3cfcb][jobs.length % 4],
+            color: highlighted ? 0xf2cf91 : [0xe6d9bf, 0xd6c7af, 0xe4dfd4, 0xc3cfcb][jobs.length % 4],
           }),
         );
         const floor: T.Mesh = new T.Mesh(shape.base, base),
           walls: T.Mesh = new T.Mesh(shape.sides, white);
         const edge = new T.LineSegments(shape.trim, gold);
-        group.add(floor, walls, new T.Mesh(shape.plinth, slab), edge);
+        const top = new T.Mesh(shape.cap, rim);
+        top.visible = false;
+        slices.push({ walls, full: shape.sides, cut: shape.cut, top });
+        group.add(floor, walls, new T.Mesh(shape.plinth, slab), edge, top);
         for (const m of [floor, walls]) {
           m.userData.scene = room.scene;
           targets.push(m);
         }
         const spaceData = space(plan, l, room, source);
-        if (spaceData) jobs.push({ room: spaceData, scene: source, depth: room.depth, group, floor, walls });
+        if (spaceData)
+          jobs.push({ room: spaceData, scene: source, depth: room.depth, group, floor, walls, base });
       }
       for (const s of scenes) {
         const p = plan.pins[s.id];
@@ -598,7 +701,7 @@ export function renderHouse(input: Input) {
         new T.Vector2(((e.clientX - r.left) / r.width) * 2 - 1, 1 - (2 * (e.clientY - r.top)) / r.height),
         view,
       );
-      const hit = cast.intersectObjects(targets, false)[0];
+      const hit = cast.intersectObjects(targets, false).find(h => h.object.visible);
       if (!hit) return;
       const id = hit.object.userData.scene as number;
       const l = levels.find(t => t.floor === plan.pins[id]?.floor);
@@ -666,8 +769,9 @@ export function renderHouse(input: Input) {
       let ok = 0,
         depthSkipped = 0;
       for (const [n, j] of selected.entries()) {
+        if (!photos) await waitForPhotos();
         if (signal.aborted) return;
-        report("Po ngarkohen pamjet · " + (n + 1) + "/" + selected.length);
+        if (photos) report("Po ngarkohen pamjet · " + (n + 1) + "/" + selected.length);
         try {
           const img = await panorama(j.scene, resolution, signal, low || total > 10);
           if (signal.aborted) return;
@@ -680,8 +784,8 @@ export function renderHouse(input: Input) {
           tex.anisotropy = small ? 1 : Math.min(4, renderer.capabilities.getMaxAnisotropy());
           const range = empty;
           const mat = keep(surfaceMaterial(j.room.camera, tex, range, j.room.height));
-          j.floor.material = mat;
-          j.walls.material = mat;
+          j.material = mat;
+          if (photos) j.floor.material = j.walls.material = mat;
           ok++;
           draw();
           const packed = input.detail?.[j.scene.id];
@@ -723,6 +827,8 @@ export function renderHouse(input: Input) {
                 );
                 mesh.userData.scene = j.scene.id;
                 j.group.add(mesh);
+                details.push(mesh);
+                mesh.visible = photos;
                 targets.push(mesh);
                 if (packed && !small && !low && total <= 12) {
                   const border = edgesBelow(m, j.room.camera);
@@ -733,6 +839,8 @@ export function renderHouse(input: Input) {
                     );
                     side.userData.scene = j.scene.id;
                     j.group.add(side);
+                    details.push(side);
+                    side.visible = photos;
                     targets.push(side);
                   }
                 }
@@ -799,6 +907,8 @@ export function renderHouse(input: Input) {
                       );
                       detailMesh.userData.scene = j.scene.id;
                       j.group.add(detailMesh);
+                      details.push(detailMesh);
+                      detailMesh.visible = photos;
                       targets.push(detailMesh);
                     }
                     draw();
@@ -815,6 +925,7 @@ export function renderHouse(input: Input) {
         await new Promise(resolve => window.setTimeout(resolve, 25));
       }
       for (const refine of extras) {
+        if (!photos) await waitForPhotos();
         if (signal.aborted) return;
         try {
           await refine();
@@ -822,7 +933,7 @@ export function renderHouse(input: Input) {
           /* The primary image remains in use. */
         }
       }
-      if (!signal.aborted)
+      if (!signal.aborted && photos)
         report(
           [
             ok < total ? ok + "/" + total + " dhoma me foto" : "",
@@ -832,9 +943,35 @@ export function renderHouse(input: Input) {
             .join(" · "),
         );
     }
-    if (input.photos) void load();
-    else report("");
-    return { destroy, scale, rotate, reset };
+    // Swap cached geometry and materials in the same renderer. Changing
+    // display modes leaves the current zoom, orbit and texture budget intact.
+    function cutaway(value: boolean) {
+      if (signal.aborted || value === short) return;
+      short = value;
+      for (const part of slices) {
+        part.walls.geometry = short ? part.cut : part.full;
+        part.top.visible = short;
+      }
+      draw();
+    }
+    function setPhotos(value: boolean) {
+      if (signal.aborted || (value === photos && started)) return;
+      photos = value;
+      for (const j of jobs) {
+        j.floor.material = photos && j.material ? j.material : j.base;
+        j.walls.material = photos && j.material ? j.material : white;
+      }
+      for (const m of details) m.visible = photos;
+      if (photos) resume?.();
+      if (photos && !started) {
+        started = true;
+        void load();
+      }
+      if (!photos) report("");
+      draw();
+    }
+    setPhotos(photos);
+    return { destroy, scale, rotate, reset, cutaway, setPhotos };
   } catch (error) {
     destroy();
     throw error;

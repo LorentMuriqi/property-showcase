@@ -1,5 +1,5 @@
 import { type Plan, type Pin, wrap } from "../auraPlan";
-import { clamp, covers, validPolygon, type Level, type XY } from "./geometry";
+import { clamp, covers, overlaps as intersect, validPolygon, type Level, type XY } from "./geometry";
 import {
   EYE,
   HEIGHT,
@@ -61,15 +61,12 @@ function group(views: View[], cfg: LayoutInput, tick: (i: number) => void) {
   const linked = new Set(cfg.links.flatMap(l => [l.a + "/" + l.b, l.b + "/" + l.a]));
   const rank = new Map(views.map(v => [v, 0]));
   for (const [i, v] of views.entries()) {
-    tick(i);
-    const pool = views
-      .slice(0, i)
-      .map((t, k) => ({
-        t,
-        linked: linked.has(t.id + "/" + v.id),
-        error: similarity(t, v).error,
-        gap: i - k,
-      }));
+    const pool = views.slice(0, i).map((t, k) => ({
+      t,
+      linked: linked.has(t.id + "/" + v.id),
+      error: similarity(t, v).error,
+      gap: i - k,
+    }));
     pool.sort(
       (a, b) =>
         Number(b.linked) - Number(a.linked) || a.error + Math.min(6, a.gap) - b.error - Math.min(6, b.gap),
@@ -96,6 +93,7 @@ function group(views: View[], cfg: LayoutInput, tick: (i: number) => void) {
       );
       for (const q of [t, v]) rank.set(q, rank.get(q)! + weight);
     }
+    tick(i);
   }
   edges.sort((a, b) => b.weight - a.weight);
   const free = new Set(views),
@@ -286,8 +284,91 @@ function join(e: Edge, placed: Group[]) {
         r.top - s.top,
         r.bottom - s.bottom,
       );
-  const aim = bounds(walls(b));
-  return !placed.some(g => overlaps(bounds(walls(g)), aim));
+  const position: XY = [b.x, b.z];
+  const wall = across ? 0 : 1,
+    along = 1 - wall;
+  const direction = Math.sign(across ? u : v);
+  const objects = placed.map(g => {
+    const shape = walls(g).map<XY>(([x, z]) => [round(x), round(z)]);
+    return { shape, box: bounds(shape) };
+  });
+  const outline = walls(b).map<XY>(([x, z]) => [round(x), round(z)]);
+  const fixed = objects[placed.indexOf(a)].shape;
+  const moving = bounds(outline);
+  const fits = (shape: XY[]) => {
+    const box = bounds(shape);
+    return !objects.some(
+      t =>
+        overlaps(t.box, box) && ((shape.length === 4 && t.shape.length === 4) || intersect(t.shape, shape)),
+    );
+  };
+  // A fitted room may have a recessed corner. Matching its outer bounding
+  // box alone can leave a visible gap. Search only opposite, parallel wall
+  // segments with enough shared length to contain a passage.
+  function faces(poly: XY[], sign: number) {
+    return poly.flatMap((p, i) => {
+      const q = poly[(i + 1) % poly.length];
+      if (p[wall] !== q[wall] || sign * (wall ? -1 : 1) * (q[along] - p[along]) < 0.72) return [];
+      return [{ at: p[wall], lo: Math.min(p[along], q[along]), hi: Math.max(p[along], q[along]) }];
+    });
+  }
+  const left = faces(fixed, direction),
+    right = faces(outline, -direction);
+  const span = (p: (typeof left)[number], q: (typeof left)[number], shift: number) =>
+    Math.min(p.hi, q.hi + shift) - Math.max(p.lo, q.lo + shift);
+  if (
+    left.some(p => right.some(q => Math.abs(p.at - q.at) < 0.0003 && span(p, q, 0) >= 0.72)) &&
+    fits(outline)
+  )
+    return true;
+  // The first placement can collide with a neighbouring room by a few
+  // centimetres. Slide to the nearest admissible edge while constraining
+  // both the observed sightline and the size of the adjustment.
+  const origin: XY = [x, z],
+    dest = camera(b, e.to);
+  const offsets = [0];
+  for (const { box } of objects) {
+    const lo = across ? box.top - moving.bottom : box.left - moving.right,
+      hi = across ? box.bottom - moving.top : box.right - moving.left;
+    if (Math.abs(lo) <= 0.55) offsets.push(lo);
+    if (Math.abs(hi) <= 0.55) offsets.push(hi);
+  }
+  const candidates: { shift: XY; cost: number }[] = [];
+  for (const p of left)
+    for (const q of right) {
+      const normal = p.at - q.at;
+      if (
+        Math.abs(normal) > 1.35 ||
+        direction * (p.at - origin[wall]) <= 0 ||
+        direction * (dest[wall] - q.at) <= 0
+      )
+        continue;
+      const min = p.lo + 0.725 - q.hi,
+        max = p.hi - 0.725 - q.lo;
+      if (min > max) continue;
+      for (const move of [...offsets, clamp(0, min, max)]) {
+        if (Math.abs(move) > 0.55 || span(p, q, move) < 0.72) continue;
+        const shift: XY = across ? [normal, move] : [move, normal];
+        const cx = dest[0] + shift[0] - x,
+          cz = dest[1] + shift[1] - z;
+        const error = Math.abs(turn(Math.atan2(cx, -cz) - axis));
+        if (error > Math.PI / 22.5) continue;
+        const t = (p.at - origin[wall]) / (dest[wall] + normal - origin[wall]);
+        const hit = origin[along] + t * (dest[along] + move - origin[along]);
+        if (hit < Math.max(p.lo, q.lo + move) - 0.03 || hit > Math.min(p.hi, q.hi + move) + 0.03) continue;
+        candidates.push({ shift, cost: Math.hypot(...shift) + error * 2 });
+      }
+    }
+  candidates.sort((a, b) => a.cost - b.cost);
+  for (const {
+    shift: [sx, sz],
+  } of candidates) {
+    if (!fits(outline.map(([x, y]) => [round(x + sx), round(y + sz)]))) continue;
+    b.x = position[0] + sx;
+    b.z = position[1] + sz;
+    return true;
+  }
+  return false;
 }
 function arrange(groups: Group[], edges: Edge[], sections: Model["sections"]) {
   const free = new Set(groups),

@@ -1,6 +1,8 @@
-import { useRef, memo, useCallback, useEffect, useMemo, useState } from "react";
+import { lazy, Suspense, useRef, memo, useCallback, useEffect, useMemo, useState } from "react";
 import {
   Box,
+  Map as MapIcon,
+  RefreshCw,
   ArrowDown,
   ArrowUp,
   Check,
@@ -28,6 +30,9 @@ import { saveTourPlan } from "@/lib/auraPlanStore";
 import AuraFloorBoard from "@/components/AuraFloorBoard";
 import "./auraFloorEditor.css";
 
+const AutoPreview = lazy(() =>
+  import("../AutoPlan").catch(() => ({ default: () => <p>Plani nuk u hap. Rifresko faqen.</p> })),
+);
 type Props = {
   client: boolean;
   owner: string;
@@ -42,7 +47,7 @@ type XY = { x: number; y: number };
 // Rebuilding a model must not itself trigger a second build.
 function autoStamp(scenes: MapScene[], plan: Plan) {
   const source = JSON.stringify([
-    4,
+    5,
     plan.floors.map(f => f.id),
     scenes.map(s => [
       s.id,
@@ -231,16 +236,31 @@ export const AuraFloorEditor = memo(function AuraFloorEditor({
               : "";
   const [pending, setPending] = useState<"scan" | "write" | null>(null);
   const [note, setNote] = useState("");
+  const [preview, showPreview] = useState(false);
+  type Choice = { flat: boolean; volume: boolean; force?: boolean };
+  const [intent, setIntent] = useState<Choice>();
+  const [retry, setRetry] = useState<Choice>();
+  const [progress, track] = useState({ flat: 0, volume: 0 });
   const task = useRef<AbortController | null>(null);
-  const lastFailure = useRef("");
+  const halted = useRef("");
   const memo = useRef<import("@/lib/house/autoBuild").Memo>(new Map());
-  const resume = useRef(false);
-  const auto = stored?.auto3d;
-  const enabled = auto ? auto.enabled : stored?.house?.enabled === true;
+  const resume = useRef<Choice | null>(null);
+  const auto = stored?.auto3d,
+    sheet = auto?.sheet;
+  const volume = !!auto?.enabled;
+  const oldHouse = (!auto || auto.legacyHouse) && stored?.house?.enabled === true;
+  // On an existing automatic tour add a map only when it has no manual
+  // drawing or pins. Retain a deliberate switch-off across subsequent imports.
+  const flat =
+    sheet?.enabled ??
+    (volume && !stored?.floors.some(f => f.image) && !Object.keys(stored?.pins ?? {}).length);
   const stamp = useMemo(() => (stored ? autoStamp(scenes, stored) : ""), [scenes, stored]);
-  const startedStamp = useRef("");
+  const started = useRef("");
   const latest = useRef(stamp);
   latest.current = stamp;
+  const staleMap = !!(flat && (sheet?.stamp !== stamp || (!!scenes.length && !sheet.data)));
+  const staleModel = volume && (auto?.stamp !== stamp || (!!scenes.length && !auto?.key));
+  const blocked = !!draft || saving || !stored || !!legacy;
   useEffect(
     () => () => {
       task.current?.abort();
@@ -249,108 +269,151 @@ export const AuraFloorEditor = memo(function AuraFloorEditor({
     [],
   );
   useEffect(() => {
+    if (!pending || draft) return;
     const warn = (e: BeforeUnloadEvent) => {
       e.preventDefault();
       e.returnValue = "";
     };
-    if (!pending || draft) return;
     window.addEventListener("beforeunload", warn);
     return () => window.removeEventListener("beforeunload", warn);
   }, [pending, draft]);
   const run = useCallback(
-    async (enable: boolean) => {
+    async (choice: Choice) => {
       if (task.current || saving || draft || legacy || !stored) return;
       const ctl = new AbortController();
       task.current = ctl;
-      startedStamp.current = stamp;
-      resume.current = enable;
+      started.current = stamp;
+      resume.current = choice;
+      setRetry(undefined);
+      setIntent(choice);
+      track({ flat: 0, volume: 0 });
       setPending("scan");
-      setNote(enable ? "Po përgatit modelin…" : "Po çaktivizoj Dollhouse…");
+      setNote(
+        scenes.length && (choice.flat || choice.volume)
+          ? "Po përgatis panoramat…"
+          : "Po përditësoj cilësimet…",
+      );
       try {
         const { buildAuto } = await import("@/lib/house/autoBuild");
         const next = await buildAuto(
-          { memo: memo.current, scenes, client, owner, plan: stored, stamp, enable },
+          {
+            memo: memo.current,
+            scenes,
+            client,
+            owner,
+            plan: stored,
+            stamp,
+            enable: choice.volume,
+            map: choice.flat,
+            force: choice.force,
+            progress: v => {
+              if (task.current !== ctl || ctl.signal.aborted) return;
+              track(prev => ({ flat: Math.max(prev.flat, v.flat), volume: Math.max(prev.volume, v.volume) }));
+            },
+          },
           ctl.signal,
           msg => {
-            if (!ctl.signal.aborted) setNote(msg);
+            if (!ctl.signal.aborted && task.current === ctl) setNote(msg);
           },
           () => {
             if (ctl.signal.aborted || latest.current !== stamp)
               throw new DOMException("Anuluar", "AbortError");
             setPending("write");
-            setNote("Po ruhet…");
+            setNote("Po ruaj ndryshimet…");
           },
         );
         if (task.current !== ctl) return;
-        lastFailure.current = "";
-        resume.current = false;
+        halted.current = "";
+        resume.current = null;
         onSaved(next);
+        if (!choice.flat) showPreview(false);
         setNote("");
       } catch (e) {
         if (task.current !== ctl) return;
-        if (!ctl.signal.aborted || latest.current === stamp) resume.current = false;
-        lastFailure.current = stamp;
-        setNote(
-          ctl.signal.aborted ? "Analiza u anulua." : e instanceof Error ? e.message : "Modeli nuk u ruajt.",
-        );
+        if (!ctl.signal.aborted || latest.current === stamp) {
+          resume.current = null;
+          halted.current = stamp;
+          setRetry(choice);
+          setNote(
+            ctl.signal.aborted
+              ? "Analiza u anulua."
+              : e instanceof Error
+                ? e.message
+                : "Ndryshimet nuk u ruajtën.",
+          );
+        }
       } finally {
         if (task.current === ctl) {
           task.current = null;
           setPending(null);
+          setIntent(undefined);
         }
       }
     },
     [scenes, client, owner, stored, stamp, saving, draft, legacy, onSaved],
   );
-  // On a bulk import the parent refreshes the complete scene list. Wait
-  // for that list to settle, and never retry a failing build in a loop.
   useEffect(() => {
-    if (
-      (!resume.current && (!auto?.enabled || auto.stamp === stamp)) ||
-      draft ||
-      legacy ||
-      saving ||
-      pending ||
-      lastFailure.current === stamp
-    )
+    if (blocked || pending || halted.current === stamp || (!resume.current && !staleMap && !staleModel))
       return;
-    const id = window.setTimeout(() => void run(true), 1200);
-    return () => window.clearTimeout(id);
-  }, [auto, stamp, draft, legacy, saving, pending, run]);
+    const timer = window.setTimeout(() => void run(resume.current ?? { flat, volume }), 1200);
+    return () => window.clearTimeout(timer);
+  }, [flat, volume, stamp, blocked, pending, staleMap, staleModel, run]);
   useEffect(() => {
-    if (pending === "scan" && task.current && startedStamp.current !== stamp) task.current.abort();
+    if (pending === "scan" && started.current !== stamp) task.current?.abort();
+    if (!pending && halted.current && halted.current !== stamp) {
+      halted.current = "";
+      setNote("");
+      setRetry(undefined);
+    }
   }, [stamp, pending]);
-  const caption =
-    note ||
-    (legacy || !stored
-      ? "Kontrollo konfigurimin e planit në Supabase."
-      : draft
-        ? "Ruaj ose anulo ndryshimet në planin 2D para aktivizimit."
-        : !enabled
-          ? "Aktivizoje për rindërtim automatik nga panoramat 360°."
-          : !auto
-            ? "Modeli i mëparshëm është aktiv."
-            : !scenes.length
-              ? "Aktiv. Rindërtimi nis kur të importosh fotot."
-              : auto.stamp !== stamp
-                ? "Po pres përditësimin e panoramave…"
-                : "Aktiv · " +
-                  auto.used +
-                  "/" +
-                  scenes.length +
-                  " panorama · " +
-                  auto.rooms +
-                  " " +
-                  (auto.rooms === 1 ? "dhomë" : "dhoma") +
-                  (auto.ai ? " · Thellësi AI në " + auto.ai + "/" + auto.rooms : "") +
-                  (auto.stereo ? " · Stereo në " + auto.stereo + "/" + auto.rooms : "") +
-                  (auto.unavailable
-                    ? " · Nuk u hap modeli AI. Kontrollo skedarët e motorit 3D dhe lidhjen."
-                    : "") +
-                  (auto.separate
-                    ? " · Model i pjesshëm. Hapësirat pa lidhje të sigurt hapen veçmas. Shto pamje të përbashkëta te dyert për t’i lidhur."
-                    : "") +
-                  (auto.used < scenes.length ? " · Disa pamje nuk kishin kufij të qartë." : ""));
+  const enabledFlat = !!sheet?.enabled;
+  const locked = blocked || !!pending;
+  const partial = (gaps: number) => (gaps ? " · Pjesë pa lidhje. Shto panorama te kalimet." : "");
+  const label = (n: number) => n + (n === 1 ? " dhomë" : " dhoma");
+  const idle = "Nis automatikisht kur të importosh fotot.";
+  const rows = [
+    {
+      id: "flat" as const,
+      icon: MapIcon,
+      name: "Plani 2D",
+      button: "Plani 2D automatik",
+      enabled: enabledFlat,
+      status: !enabledFlat
+        ? "Vizato dhomat dhe pozicionet e kamerave nga fotot 360°."
+        : !scenes.length
+          ? idle
+          : staleMap
+            ? "Po pres panoramat e përditësuara…"
+            : sheet.used + "/" + scenes.length + " panorama · " + label(sheet.rooms) + partial(sheet.parts),
+      ready: !!(sheet?.data && !staleMap),
+      change: () => run({ flat: !enabledFlat, volume }),
+    },
+    {
+      id: "volume" as const,
+      icon: Box,
+      name: "Dollhouse 3D",
+      button: "Dollhouse 3D automatik",
+      enabled: volume,
+      status: !volume
+        ? oldHouse
+          ? "Modeli manual është aktiv."
+          : "Rindërto hapësirat dhe thellësinë nga të njëjtat foto."
+        : !scenes.length
+          ? idle
+          : staleModel
+            ? "Po pres panoramat e përditësuara…"
+            : auto!.used +
+              "/" +
+              scenes.length +
+              " panorama · " +
+              label(auto!.rooms) +
+              (auto!.ai ? " · Thellësi AI në " + auto!.ai + "/" + auto!.rooms : "") +
+              (auto!.stereo ? " · Stereo në " + auto!.stereo + "/" + auto!.rooms : "") +
+              partial(auto!.separate),
+      ready: !!(auto?.key && !staleModel),
+      change: () => run({ flat: enabledFlat, volume: !volume }),
+    },
+  ];
   async function save() {
     if (task.current || saving || !draft || error || waiting || unchecked) return;
     const next = readPlan({ ...draft, rev: makeId() }, scenes);
@@ -361,7 +424,7 @@ export const AuraFloorEditor = memo(function AuraFloorEditor({
     setSaving(true);
     setStatus("");
     try {
-      if (!next.auto3d && next.house?.v === 1) {
+      if ((!next.auto3d || next.auto3d.legacyHouse) && next.house?.v === 1) {
         const { houseData } = await import("@/lib/house/geometry");
         const cleaned = houseData(next);
         if (!Array.isArray(next.house.levels) || next.house.levels.some(l => !Array.isArray(l?.rooms))) {
@@ -401,8 +464,11 @@ export const AuraFloorEditor = memo(function AuraFloorEditor({
         <div>
           <h2 className="font-display text-xl text-primary font-bold">4. Plani i katit</h2>
           <p className="text-muted-foreground">
-            {plan.floors.length} {plan.floors.length === 1 ? "kat" : "kate"} · {assigned}/{scenes.length}{" "}
-            skena në plan{draft ? " · Pa ruajtur" : ""}
+            {plan.floors.length} {plan.floors.length === 1 ? "kat" : "kate"} ·{" "}
+            {enabledFlat && !staleMap && !draft
+              ? sheet.used + "/" + scenes.length + " panorama në planin 2D"
+              : assigned + "/" + scenes.length + " skena në planin manual"}
+            {draft ? " · Pa ruajtur" : ""}
           </p>
         </div>
         <button type="button" className="ap-btn" aria-expanded={open} onClick={() => setOpen(!open)}>
@@ -412,31 +478,153 @@ export const AuraFloorEditor = memo(function AuraFloorEditor({
         </button>
       </div>
       <div className="ap-auto">
-        <Box size={21} aria-hidden="true" />
-        <div className="ap-grow">
-          <strong>Dollhouse 3D</strong>
-          <p role="status" className="text-muted-foreground">
-            {caption}
-          </p>
+        <div className="ap-sources">
+          {rows.map(({ id, name, button, enabled: live, status, icon: Icon, change, ready }) => {
+            const building =
+              !!pending && !!intent?.[id] && !!scenes.length && (intent.force || !ready || !live);
+            const interrupted =
+              !pending && !!retry?.[id] && !!scenes.length && (retry.force || !ready || !live);
+            const pct = building || interrupted ? Math.min(99, progress[id]) : live && ready ? 100 : null;
+            const progressText = interrupted
+              ? "Pa ruajtur"
+              : pct === 100
+                ? "Përfunduar"
+                : "Mbeten " + (100 - (pct ?? 0)) + "%";
+            return (
+              <div
+                key={id}
+                className={
+                  "ap-source" + (live || building ? " selected" : "") + (interrupted ? " interrupted" : "")
+                }
+              >
+                <div className="ap-setting">
+                  <span className="ap-symbol">
+                    <Icon size={19} aria-hidden="true" />
+                  </span>
+                  <strong>{name}</strong>
+                  <button
+                    type="button"
+                    role="switch"
+                    aria-checked={live}
+                    aria-label={button}
+                    className="ap-btn"
+                    disabled={locked}
+                    onClick={() => void change()}
+                  >
+                    {building ? "Në punë" : live ? "Aktiv" : "Joaktiv"}
+                    <span aria-hidden="true" />
+                  </button>
+                </div>
+                {pct != null && (
+                  <div className="ap-measure">
+                    <div className="ap-numbers">
+                      <b>{pct}%</b>
+                      <span>{progressText}</span>
+                    </div>
+                    <div
+                      role="progressbar"
+                      aria-label={name}
+                      aria-valuemin={0}
+                      aria-valuemax={100}
+                      aria-valuenow={pct}
+                      aria-valuetext={pct + "% · " + progressText}
+                      className="ap-meter"
+                    >
+                      <i style={{ width: pct + "%" }} />
+                    </div>
+                  </div>
+                )}
+                <p className="text-muted-foreground">
+                  {interrupted
+                    ? live && ready
+                      ? "Versioni i mëparshëm mbetet aktiv."
+                      : "Krijimi nuk përfundoi."
+                    : building
+                      ? pending === "write"
+                        ? "Në pritje të konfirmimit…"
+                        : id === "flat" && pct != null && pct >= 97
+                          ? "Konturet janë gati. Në pritje të ruajtjes."
+                          : id === "volume" && pct != null && pct >= 74
+                            ? "Po ndërtoj sipërfaqet 3D…"
+                            : "Po analizoj panoramat…"
+                      : status}
+                </p>
+              </div>
+            );
+          })}
         </div>
-        <button
-          type="button"
-          role="switch"
-          aria-checked={enabled}
-          className="ap-btn"
-          aria-label={pending === "scan" ? "Anulo rindërtimin 3D" : "Dollhouse 3D automatik"}
-          disabled={!!draft || saving || !stored || legacy || pending === "write"}
-          onClick={() => {
-            if (pending === "scan") {
-              resume.current = false;
-              task.current?.abort();
-            } else void run(!enabled);
-          }}
-        >
-          {pending === "scan" ? "Anulo" : pending === "write" ? "Po ruhet…" : enabled ? "Aktiv" : "Joaktiv"}
-          <span aria-hidden="true" />
-        </button>
+        <div className="ap-run">
+          <div className="ap-info" role="status" aria-live="polite">
+            {note ||
+              (!stored || legacy
+                ? "Kontrollo konfigurimin e planit në Supabase."
+                : draft
+                  ? "Ruaj ose anulo ndryshimet në planin manual."
+                  : enabledFlat || volume
+                    ? scenes.length
+                      ? "Përmasat janë orientuese. Llogaritja supozon kamerën 1,50 m mbi dysheme. Plani manual ruhet veçmas."
+                      : idle
+                    : "Aktivizo një pamje ose krijoji të dyja me një analizë.")}
+          </div>
+          {pending === "scan" && (
+            <button
+              className="ap-btn"
+              type="button"
+              aria-label="Anulo analizën"
+              onClick={() => {
+                resume.current = null;
+                task.current?.abort();
+              }}
+            >
+              Anulo
+            </button>
+          )}
+          {pending === "write" && <span className="ap-sending">Po ruhet…</span>}
+          {!pending && retry && (
+            <button type="button" className="ap-btn" disabled={blocked} onClick={() => void run(retry)}>
+              Provo përsëri
+            </button>
+          )}
+          {!pending && enabledFlat && sheet?.data && (
+            <button
+              type="button"
+              className="ap-btn"
+              aria-expanded={preview}
+              onClick={() => showPreview(x => !x)}
+            >
+              <MapIcon size={15} />
+              {preview ? "Mbyll pamjen 2D" : "Shiko planin 2D"}
+            </button>
+          )}
+          {!pending && (!enabledFlat || !volume) && (
+            <button
+              className="ap-btn ap-gold"
+              type="button"
+              disabled={blocked}
+              onClick={() => void run({ flat: true, volume: true })}
+            >
+              Aktivizo 2D + 3D
+            </button>
+          )}
+          {!pending && !!scenes.length && (enabledFlat || volume) && (
+            <button
+              type="button"
+              className="ap-btn"
+              disabled={blocked}
+              title="Analizo fotot përsëri edhe kur linku është i njëjtë"
+              onClick={() => void run({ flat: enabledFlat, volume, force: true })}
+            >
+              <RefreshCw size={14} />
+              Rindërto
+            </button>
+          )}
+        </div>
       </div>
+      {preview && enabledFlat && sheet?.data && stored && (
+        <Suspense fallback={<p>Po hapet plani…</p>}>
+          <AutoPreview key={stored.rev} plan={stored} active={null} scenes={scenes} editor />
+        </Suspense>
+      )}
       {open &&
         (!scenes.length ? (
           <p className="ap-notice">Shto një skenë me panoramë për të filluar.</p>

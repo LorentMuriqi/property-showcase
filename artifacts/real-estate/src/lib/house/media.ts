@@ -3,7 +3,7 @@ import { resolveAuraPanorama } from "../auraTileAssets";
 import { clamp, type Depth } from "./geometry";
 
 // Stop oversized responses before retaining and decoding the entire object.
-async function asset(url: string, signal: AbortSignal, max: number) {
+async function asset(url: string, signal: AbortSignal, max: number, refresh = false) {
   const ctl = new AbortController(),
     stop = () => ctl.abort();
   if (signal.aborted) stop();
@@ -12,6 +12,7 @@ async function asset(url: string, signal: AbortSignal, max: number) {
   try {
     const r = await fetch(url, {
       signal: ctl.signal,
+      cache: refresh ? "reload" : "default",
       credentials: "omit",
       referrerPolicy: "no-referrer",
       mode: "cors",
@@ -53,8 +54,14 @@ function check(signal: AbortSignal) {
   if (signal.aborted) throw new DOMException("Anuluar", "AbortError");
 }
 
-export async function picture(url: string, width: number, signal: AbortSignal, panorama = true) {
-  const image = await asset(url, signal, panorama ? 20 * 1024 * 1024 : 6 * 1024 * 1024);
+export async function picture(
+  url: string,
+  width: number,
+  signal: AbortSignal,
+  panorama = true,
+  refresh = false,
+) {
+  const image = await asset(url, signal, panorama ? 20 * 1024 * 1024 : 6 * 1024 * 1024, refresh);
   check(signal);
   const canvas = document.createElement("canvas");
   let source: ImageBitmap | HTMLImageElement;
@@ -86,7 +93,13 @@ export async function picture(url: string, width: number, signal: AbortSignal, p
     if ("close" in source) source.close();
   }
 }
-export async function panorama(scene: MapScene, width: number, signal: AbortSignal, thumbnailFirst = false) {
+export async function panorama(
+  scene: MapScene,
+  width: number,
+  signal: AbortSignal,
+  thumbnailFirst = false,
+  refresh = false,
+) {
   const src = scene.imageUrl;
   const thumb = scene.thumbnailUrl;
 
@@ -98,16 +111,16 @@ export async function panorama(scene: MapScene, width: number, signal: AbortSign
     base = meta.panorama.baseUrl ?? undefined;
     if (thumbnailFirst && !meta.tiled && thumb && thumb !== base) {
       try {
-        return await picture(thumb, width, signal);
+        return await picture(thumb, width, signal, true, refresh);
       } catch {
         check(signal);
       }
     }
-    if (base) return await picture(base, width, signal);
+    if (base) return await picture(base, width, signal, true, refresh);
   } catch {
     check(signal);
   }
-  if (thumb && thumb !== base) return picture(thumb, width, signal);
+  if (thumb && thumb !== base) return picture(thumb, width, signal, true, refresh);
   throw Error("Panorama nuk u hap. Kontrollo preview.webp, formatin 2:1 dhe CORS.");
 }
 

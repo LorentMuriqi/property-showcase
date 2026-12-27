@@ -2,7 +2,18 @@
  * A bearing is clockwise from image up. Panorama yaw/pitch stay in PSV radians. */
 export type Floor = { id: string; name: string; image: string };
 export type Pin = { floor: string; x: number; y: number; offset: number | null };
+export type Sheet = {
+  v: 1;
+  enabled: boolean;
+  stamp: string;
+  data?: string;
+  rooms: number;
+  used: number;
+  parts: number;
+};
 export type Auto3D = {
+  sheet?: Sheet;
+  legacyHouse?: boolean;
   v: 1;
   enabled: boolean;
   owner: string;
@@ -127,12 +138,20 @@ export function readPlan(value: unknown, scenes: readonly MapScene[]): Plan | nu
       ))
   )
     return null;
+  const sheet = a?.sheet;
+  const validSheet =
+    sheet?.v === 1 &&
+    typeof sheet.enabled === "boolean" &&
+    typeof sheet.stamp === "string" &&
+    (sheet.data === undefined || (typeof sheet.data === "string" && sheet.data.length <= 340000)) &&
+    [sheet.rooms, sheet.used, sheet.parts].every(n => Number.isSafeInteger(n) && n >= 0);
+  const flag = a && sheet !== undefined && !validSheet ? { ...a, sheet: undefined } : a;
   return {
     v: 1,
     rev: p.rev,
     floors,
     pins,
-    ...(a ? { auto3d: a } : {}),
+    ...(flag ? { auto3d: flag } : {}),
     ...(p.house && typeof p.house === "object" ? { house: p.house } : {}),
   };
 }

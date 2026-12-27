@@ -68,6 +68,7 @@ function Radar({ offset, initial, viewer }: { offset: number; initial: number; v
 }
 
 type Props = {
+  vector?: { ratio: number; draw: (width: number, height: number) => React.ReactNode };
   plan: Plan;
   floor: Floor;
   scenes: readonly MapScene[];
@@ -86,18 +87,21 @@ export default function AuraFloorBoard({
   onSelect,
   viewer,
   editor,
+  vector,
   expanded = false,
 }: Props) {
   const frame = useRef<HTMLDivElement>(null);
   const surface = useRef<HTMLDivElement>(null);
   const [zoom, setZoom] = useState(1);
+  const panned = useRef(false);
   const pan = useRef<{ id: number; x: number; y: number; left: number; top: number } | null>(null);
   const [size, setSize] = useState({ w: 0, h: 0 });
   const [loaded, setLoaded] = useState<{ src: string; ratio: number } | null>(null);
   const [hover, setHover] = useState<number | null>(null);
   const drag = useRef<{ id: number; pointer: number; x: number; y: number; moved: boolean } | null>(null);
   const suppress = useRef(false);
-  const imageRatio = !floor.image ? 4 / 3 : loaded?.src === floor.image ? loaded.ratio : null;
+  const imageRatio =
+    vector?.ratio ?? (!floor.image ? 4 / 3 : loaded?.src === floor.image ? loaded.ratio : null);
   const ratio = imageRatio || 4 / 3;
   const scale = expanded ? zoom : 1;
   const width = Math.min(size.w, size.h * ratio) * scale;
@@ -143,11 +147,18 @@ export default function AuraFloorBoard({
   const tooltip = hover == null ? null : scenes.find(s => s.id === hover);
   const markerPos = (pin: Point) => ({ left: pin.x + "%", top: pin.y + "%" });
   return (
-    <div className="aura-board-box">
+    <div className={"aura-board-box" + (vector ? " au-vector" : "")}>
       <div
         className={"aura-board" + (scale > 1 ? " can-pan" : "")}
         ref={frame}
+        onClickCapture={e => {
+          if (vector && panned.current && e.detail) {
+            e.preventDefault();
+            e.stopPropagation();
+          }
+        }}
         onPointerDown={e => {
+          panned.current = false;
           if (
             scale <= 1 ||
             e.pointerType !== "mouse" ||
@@ -163,13 +174,27 @@ export default function AuraFloorBoard({
             left: el.scrollLeft,
             top: el.scrollTop,
           };
-          el.setPointerCapture(e.pointerId);
+          if (!vector) el.setPointerCapture(e.pointerId);
         }}
         onPointerMove={e => {
           const p = pan.current;
           if (!p || p.id !== e.pointerId) return;
+          if (vector && !panned.current) {
+            if (Math.hypot(p.x - e.clientX, p.y - e.clientY) < 5) return;
+            panned.current = true;
+            e.currentTarget.setPointerCapture(e.pointerId);
+          }
           e.currentTarget.scrollLeft = p.left + p.x - e.clientX;
           e.currentTarget.scrollTop = p.top + p.y - e.clientY;
+        }}
+        onPointerLeave={() => {
+          if (!panned.current && vector) pan.current = null;
+        }}
+        onPointerUp={() => {
+          pan.current = null;
+        }}
+        onPointerCancel={() => {
+          pan.current = null;
         }}
         onLostPointerCapture={() => {
           pan.current = null;
@@ -180,15 +205,15 @@ export default function AuraFloorBoard({
           className={"aura-surface" + (imageRatio && floor.image ? " has-image" : "")}
           style={{ width, height, cursor: editor && imageRatio ? "crosshair" : undefined }}
           onClick={e => {
-            if (!editor || !imageRatio || active === null || (e.target as Element).closest("button"))
-              return;
+            if (!editor || !imageRatio || active === null || (e.target as Element).closest("button")) return;
             const pt = relative(e.clientX, e.clientY);
             if (!pt) return;
             if (editor.aim) editor.onAim(pt, ratio);
             else editor.onPlace(active, pt);
           }}
         >
-          {floor.image && (
+          {vector && width > 0 && vector.draw(width, height)}
+          {floor.image && !vector && (
             <img
               key={floor.image}
               src={floor.image}

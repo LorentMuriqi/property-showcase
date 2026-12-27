@@ -4,6 +4,7 @@ import {
   Camera,
   ChevronDown,
   Grid2X2,
+  PanelTop,
   LocateFixed,
   DoorOpen,
   Minus,
@@ -202,12 +203,15 @@ function House({
   const [photos, setPhotos] = useState(
     () => editor || !(navigator as Navigator & { connection?: { saveData?: boolean } }).connection?.saveData,
   );
+  const [short, setShort] = useState(false);
   const [status, report] = useState("");
   const [failed, setFailed] = useState(false);
   const host = useRef<HTMLDivElement>(null),
     wrap = useRef<HTMLDivElement>(null);
 
   const api = useRef<ReturnType<typeof renderHouse> | undefined>(undefined);
+  const display = useRef({ photos, short });
+  display.current = { photos, short };
   const callbacks = useRef({ go, close });
   callbacks.current = { go, close };
   const options = useMemo(
@@ -234,13 +238,14 @@ function House({
         active,
         detail,
         partners,
-        photos,
+        photos: display.current.photos,
         test,
         onNavigate: id => callbacks.current.go(id),
         report,
         fail: () => setFailed(true),
       });
       api.current = model;
+      model.cutaway(display.current.short);
       return () => {
         model.destroy();
         api.current = undefined;
@@ -248,7 +253,13 @@ function House({
     } catch {
       setFailed(true);
     }
-  }, [visible, active, plan, scenes, photos, failed, options.length, test, detail, partners]);
+  }, [visible, active, plan, scenes, failed, options.length, test, detail, partners]);
+  useLayoutEffect(() => {
+    api.current?.setPhotos(photos);
+  }, [photos]);
+  useLayoutEffect(() => {
+    api.current?.cutaway(short);
+  }, [short]);
   useEffect(() => {
     const root = wrap.current;
     if (!root) return;
@@ -331,6 +342,15 @@ function House({
         {usable ? (
           <>
             <div className="ah-axis">
+              <button
+                type="button"
+                title="Mure të ulëta"
+                aria-label="Mure të ulëta"
+                aria-pressed={short}
+                onClick={() => setShort(v => !v)}
+              >
+                <PanelTop size={18} />
+              </button>
               <button
                 type="button"
                 title="Pamja nga lart"

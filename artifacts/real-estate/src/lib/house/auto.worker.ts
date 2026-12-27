@@ -9,7 +9,7 @@ import type { Plan, MapScene } from "../auraPlan";
 // A single worker per build. No browser globals, remote inference, keys or
 // scene URLs in this process. Transfer one resized panorama at a time.
 type Job =
-  | { type: "scan" | "refill"; frame: Frame; engine: Engine; prediction?: Patches }
+  | { type: "scan" | "refill"; frame: Frame; engine: Engine; prediction?: Patches; flat?: boolean }
   | { type: "layout"; config: LayoutInput }
   | {
       type: "depth";
@@ -186,6 +186,7 @@ async function work(job: Job) {
       if (!view) return { accepted: false };
       views.push(view);
     }
+    if (job.flat) return { accepted: true, prediction: job.prediction ? undefined : field };
     colors.delete(job.frame.id);
     colors.set(job.frame.id, thumbnail(job.frame));
     if (colors.size > 48) colors.delete(colors.keys().next().value!);
@@ -204,7 +205,10 @@ async function work(job: Job) {
     };
   }
   if (!model) throw Error("Mungon modeli.");
-  if (job.type === "done") return model;
+  if (job.type === "done") {
+    if (unavailable) model.unavailable = true;
+    return model;
+  }
   if (job.type !== "depth") throw Error("Veprim i panjohur.");
   const { a, b } = job;
   const missing = (b == null ? [a] : [a, b]).filter(id => !cache.has(id));
@@ -237,7 +241,7 @@ async function work(job: Job) {
       ref,
       grey(cache.get(b)!),
       new AbortController().signal,
-      () => {},
+      fraction => post({ depthPart: fraction * 0.6 }),
     );
     if (sample.count) {
       const base = roomDepth(shape, 256);
@@ -255,6 +259,7 @@ async function work(job: Job) {
     }
   }
   if (depth) {
+    post({ depthPart: 0.66 });
     const peers: Observation[] = [];
     const picture = colors.get(a);
     if (primary && picture) {
@@ -275,6 +280,7 @@ async function work(job: Job) {
       }
       fuse(shape, depth, picture, peers);
     }
+    post({ depthPart: 0.9 });
     const data = pack(shape, depth, ref);
     if (data) {
       model.detail[a] = data;

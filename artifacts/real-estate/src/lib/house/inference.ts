@@ -179,8 +179,8 @@ export async function predict(engine: Engine, frame: Frame, progress: (n: number
   const infer = await (session ??= open(engine));
   const maps: Float32Array[] = [];
   for (let s = 0; s < 4; s++) {
-    progress(s + 1);
     maps.push(await infer(face(frame, (s * TAU) / 4, engine.size), engine.size));
+    progress(s + 1);
   }
   return compress(maps, engine.size);
 }

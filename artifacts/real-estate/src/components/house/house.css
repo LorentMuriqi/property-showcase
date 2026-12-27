@@ -208,7 +208,12 @@
     padding: 0 5px;
   }
 }
-@container (max-height:310px) {
+.ah-axis button[aria-pressed="true"] {
+  color: #f8cb6c;
+  background: #e8ae391f;
+  box-shadow: inset 0 0 0 1px #fac35660;
+}
+@container (max-height:350px) {
   .ah-shell :is(header, footer) {
     padding-top: 3px;
     padding-bottom: 3px;

@@ -1,0 +1,169 @@
+.aura-tools .aura-plan-pop.au-vector-pop {
+  grid-template-rows: minmax(0, 1fr);
+}
+.au-blueprint {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  grid-template-rows: 46px minmax(0, 1fr) 41px auto;
+  color: #f7f8f8;
+  min-width: 0;
+  min-height: 0;
+  text-align: left;
+  font:
+    500 13px/1.36 system-ui,
+    sans-serif;
+  container-type: inline-size;
+}
+.au-blueprint.au-preview {
+  height: clamp(365px, 58vh, 670px);
+  padding: 3px 12px 8px;
+  border-radius: 16px;
+  margin-top: 14px;
+  background: #152127;
+}
+.au-blueprint :is(header, footer) {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 0 4px;
+  min-width: 0;
+}
+.au-blueprint :is(header, footer) > svg {
+  color: #f3c660;
+  flex-shrink: 0;
+}
+.au-list {
+  display: flex;
+  position: relative;
+  flex: 1;
+  align-items: center;
+  min-width: 0;
+  color: inherit;
+}
+.au-list select,
+.aura-editor .au-list select {
+  min-width: 0;
+  appearance: none;
+  outline-offset: 1px;
+  border: none;
+  background: transparent;
+  color: inherit;
+  text-overflow: ellipsis;
+  padding: 0 18px 0 1px;
+  height: 35px;
+  width: 100%;
+  font: inherit;
+  font-weight: 600;
+  cursor: pointer;
+}
+.au-list option {
+  color: white;
+  background: #162127;
+}
+.au-list > svg {
+  pointer-events: none;
+  position: absolute;
+  right: 2px;
+}
+.au-blueprint footer .au-list select {
+  font-weight: 500;
+}
+.au-blueprint .au-area {
+  font-weight: 650;
+  letter-spacing: 0.01em;
+  border-radius: 7px;
+  background: #ffffff0f;
+  padding: 4px 7px;
+  color: #f7d179;
+  white-space: nowrap;
+}
+.au-blueprint .au-map {
+  height: 100%;
+  width: 100%;
+  min-width: 0;
+  min-height: 0;
+  overflow: hidden;
+  position: relative;
+  border-radius: 12px;
+}
+.au-vector .aura-board,
+.au-vector .aura-surface {
+  background: #f7f6ef;
+  border-radius: 0;
+}
+.au-vector .aura-pin span {
+  background: #274454;
+  box-shadow: 0 1px 4px #1d273342;
+  font-size: 10px;
+  min-width: 21px;
+  height: 21px;
+}
+.au-vector .aura-pin:is(.is-active, :hover, :focus-visible) span {
+  background: #f8c34f;
+  color: #13202b;
+  border-color: #162529;
+  box-shadow: 0 0 0 2px #fff;
+}
+.au-vector .aura-beam > .aura-radar {
+  height: 120px;
+  width: 120px;
+  left: -60px;
+  top: -60px;
+}
+.au-vector .au-room:hover polygon:first-of-type {
+  fill: #fae6ae;
+}
+.au-disclaimer {
+  font: 500 11px/1.4 system-ui;
+  color: #c7ced0;
+  padding: 0 4px 8px;
+}
+.au-blueprint :is(.au-manual, .au-save-plan),
+.au-map-error button {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  font: 600 12px/1 system-ui;
+  padding: 8px;
+  background: #ffffff0c;
+  color: #efd489;
+  border: 1px solid #ffffff22;
+  cursor: pointer;
+  border-radius: 8px;
+}
+.au-blueprint .au-save-plan:hover,
+.au-blueprint .au-manual:hover {
+  background: #ffffff1c;
+}
+.au-map-error {
+  color: white;
+  margin: auto;
+  padding: 16px;
+  display: flex;
+  gap: 8px;
+  flex-wrap: wrap;
+  align-items: center;
+}
+@container (max-width:355px) {
+  .au-blueprint :is(header, footer) {
+    gap: 4px;
+    padding: 0 1px;
+  }
+  .au-blueprint .au-list select {
+    font-size: 12px;
+  }
+  .au-disclaimer {
+    font-size: 10px;
+  }
+  .au-vector .aura-beam > .aura-radar {
+    height: 100px;
+    width: 100px;
+    left: -50px;
+    top: -50px;
+  }
+}
+@media (max-height: 460px) {
+  .au-blueprint:not(.au-preview) .au-disclaimer {
+    display: none;
+  }
+}
