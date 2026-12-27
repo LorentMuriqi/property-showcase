@@ -19,6 +19,7 @@ export type View = {
   sides: number[];
   outline: XY[];
   features: Feature[];
+  fine?: Feature[];
   fingerprint: Uint8Array;
   hash: string;
 };
@@ -517,4 +518,29 @@ export function throughDoor(a: View, b: View, matches = correspondences(a, b)): 
   return first.n >= Math.max(12, pairs.length * 0.45, second.n * 1.55)
     ? { a: a.id, b: b.id, yaw: turn(first.phi), target: turn(first.phi - first.theta) }
     : null;
+}
+
+// The structural detector is calibrated on a 768 px view. Retain that
+// angular scale while extracting an independent fine-scale descriptor set.
+// Inference and stereo receive the original 1536 px analysis frame.
+export function scanDetailed(frame: Frame, ranges?: Float32Array) {
+  if (frame.width !== 1536) return scan(frame, ranges);
+  const w = frame.width,
+    px = frame.pixels,
+    coarse = new Uint8ClampedArray((w * w) / 2);
+  const lum = new Uint8Array((w * w) / 2);
+  for (let i = 0; i < lum.length; i++)
+    lum[i] = (54 * px[4 * i] + 183 * px[4 * i + 1] + 19 * px[4 * i + 2]) >> 8;
+  for (let y = 0; y < w / 2; y += 2)
+    for (let x = 0; x < w; x += 2) {
+      const i = (y * w + x) * 4,
+        j = y * w + 2 * x;
+      for (let k = 0; k < 3; k++)
+        coarse[j + k] = (px[i + k] + px[i + k + 4] + px[i + k + 4 * w] + px[i + k + 4 * w + 4] + 2) >> 2;
+      coarse[j + 3] = 255;
+    }
+  const view = scan({ ...frame, width: w / 2, pixels: coarse }, ranges);
+  if (!view) return scan(frame, ranges);
+  view.fine = features(lum, w);
+  return view;
 }

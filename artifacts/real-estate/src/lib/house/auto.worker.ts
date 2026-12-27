@@ -1,6 +1,7 @@
 import { fuse, thumbnail, type Observation } from "./fusion";
 import { neural, predict, profile, type Patches, type Engine } from "./inference";
-import { scan, type Frame, type View } from "./vision";
+import { painter, type Shot } from "./bake";
+import { scanDetailed, type Frame, type View } from "./vision";
 import { assemble, type LayoutInput, type Model } from "./assemble";
 import { stereo, type Grey } from "./stereo";
 import { covers, roomDepth, space, camera, reliefMesh, type Space, type Depth } from "./geometry";
@@ -17,6 +18,7 @@ type Job =
       b?: number;
       engine: Engine;
     }
+  | { type: "paint"; a: number }
   | { type: "done" };
 const views: View[] = [],
   cache = new Map<number, Frame>();
@@ -24,6 +26,12 @@ const fields = new Map<number, Patches>(),
   colors = new Map<number, Uint8Array>();
 let unavailable = false;
 let model: Model | undefined;
+let atlasSize = 0,
+  atlasBytes = 0;
+let brush: ReturnType<typeof painter> | undefined;
+let queue: number[] = [];
+let owner: number | undefined;
+
 const post = (payload: unknown) => self.postMessage(payload);
 function grey({ width, pixels }: Frame) {
   const values = new Float32Array((width * width) / 2);
@@ -182,7 +190,7 @@ async function work(job: Job) {
       if (fields.size > 72) fields.delete(fields.keys().next().value!);
     }
     if (job.type === "scan") {
-      const view = scan(job.frame, field ? profile(field) : undefined);
+      const view = scanDetailed(job.frame, field ? profile(field) : undefined);
       if (!view) return { accepted: false };
       views.push(view);
     }
@@ -196,6 +204,11 @@ async function work(job: Job) {
   if (job.type === "layout") {
     const out = assemble(views, job.config, n => post({ step: n, total: views.length }));
     model = out.model;
+    if (job.config.r2) {
+      const n = model.levels.reduce((s, x) => s + x.rooms.length, 0);
+      atlasSize = n <= 4 ? 1280 : n <= 16 ? 1024 : n <= 48 ? 768 : n <= 110 ? 512 : 384;
+      model.atlases = {};
+    }
     if (unavailable) model.unavailable = true;
     views.length = 0;
     return {
@@ -208,6 +221,26 @@ async function work(job: Job) {
   if (job.type === "done") {
     if (unavailable) model.unavailable = true;
     return model;
+  }
+  if (job.type === "paint") {
+    if (!brush || owner !== job.a || !model.atlases) throw Error("Mungon pamja e dhomës.");
+    while (queue.length) {
+      const id = queue[0],
+        img = cache.get(id);
+      if (!img) return { missing: id };
+      brush.draw(img);
+      queue.shift();
+      cache.delete(id);
+      colors.delete(id);
+      fields.delete(id);
+    }
+    const atlas = await brush.finish();
+    if ((atlasBytes += atlas.image.length) > 10900000 || atlas.image.length > 2300000)
+      throw Error("Modeli është shumë i madh. Ndaje turin në pjesë ose përdor rindërtimin standard.");
+    model.atlases[job.a] = atlas;
+    brush = undefined;
+    owner = undefined;
+    return {};
   }
   if (job.type !== "depth") throw Error("Veprim i panjohur.");
   const { a, b } = job;
@@ -281,18 +314,44 @@ async function work(job: Job) {
       fuse(shape, depth, picture, peers);
     }
     post({ depthPart: 0.9 });
-    const data = pack(shape, depth, ref);
-    if (data) {
-      model.detail[a] = data;
+    if (atlasSize) {
       if (primary) model.ai++;
-      if (next && b != null && second) {
-        const other = pack({ ...shape, camera: next, id: b }, second, grey(cache.get(b)!));
-        if (other) {
-          model.detail[b] = other;
-          model.partners[a] = b;
+    } else {
+      const data = pack(shape, depth, ref);
+      if (data) {
+        model.detail[a] = data;
+        if (primary) model.ai++;
+        if (next && b != null && second) {
+          const other = pack({ ...shape, camera: next, id: b }, second, grey(cache.get(b)!));
+          if (other) {
+            model.detail[b] = other;
+            model.partners[a] = b;
+          }
         }
       }
     }
+  }
+  if (atlasSize) {
+    // Every accepted view participates in registration. Only well-placed
+    // cameras can supply pixels. Stream evicted frames again, one at a time.
+    const shots: Shot[] = [];
+    const bad = new Set(model.approximate);
+    for (const [key, pin] of Object.entries(model.pins)) {
+      const id = Number(key);
+      if (bad.has(id) || pin.floor !== level.floor || !covers(room.polygon, pin.x, pin.y)) continue;
+      const c = camera(plan, level, scene(id));
+      if (!c) continue;
+      const patch = fields.get(id);
+      const shapeAt = { ...shape, camera: c, id };
+      const range =
+        (id === a ? depth : id === b ? second : undefined) ??
+        (patch ? neural(patch, shapeAt).depth : roomDepth(shapeAt, 256));
+      shots.push({ id, camera: c, depth: range, rgb: colors.get(id) });
+    }
+    brush = painter(shape, shots, atlasSize);
+    owner = a;
+    queue = shots.map(s => s.id).sort((x, y) => Number(cache.has(y)) - Number(cache.has(x)));
+    return {};
   }
   fields.delete(a);
   colors.delete(a);

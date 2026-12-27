@@ -35,6 +35,7 @@ export default function AuraHouse(props: Props) {
 }
 
 type AutomaticData = {
+  atlases: Record<string, import("@/lib/house/atlas").Atlas>;
   detail: Record<string, string>;
   partners: Record<string, number>;
   sections: Record<string, number>;
@@ -81,7 +82,8 @@ function Automatic(props: Props) {
       if (!synthetic) throw Error();
       const h = houseData(synthetic);
       if (!h.levels.some(l => l.rooms.length)) throw Error();
-      const detail: Record<string, string> = {},
+      const atlases: AutomaticData["atlases"] = {},
+        detail: Record<string, string> = {},
         partners: Record<string, number> = {},
         sections: Record<string, number> = {};
       for (const l of h.levels)
@@ -89,6 +91,26 @@ function Automatic(props: Props) {
           // Automatic captures contain no external URLs. Only scene IDs
           // from this tour can select a photo or a stereo surface.
           delete r.depth;
+          const atlas = data.atlases?.[r.scene];
+          if (
+            atlas?.v === 1 &&
+            [384, 512, 768, 1024, 1280].includes(atlas.size) &&
+            typeof atlas.image === "string" &&
+            atlas.image.length < 2300001 &&
+            Array.isArray(atlas.blocks) &&
+            atlas.blocks.length <= 10 &&
+            atlas.blocks.every(
+              (box: unknown) =>
+                Array.isArray(box) &&
+                box.length === 5 &&
+                box.every(n => Number.isFinite(n) && Math.abs(n) < 520) &&
+                box[0] < box[2] &&
+                box[1] < box[3] &&
+                box[4] > 0 &&
+                box[4] < l.height,
+            )
+          )
+            atlases[r.scene] = atlas;
           const s = data.detail?.[r.scene];
           if (typeof s === "string" && s.length <= 180000) detail[r.scene] = s;
           const part = data.sections?.[r.scene];
@@ -103,7 +125,7 @@ function Automatic(props: Props) {
             partners[r.scene] = id;
           }
         }
-      setLoaded({ plan: { ...synthetic, house: h }, detail, partners, sections });
+      setLoaded({ plan: { ...synthetic, house: h }, atlases, detail, partners, sections });
     }
     void load()
       .catch(() => {
@@ -155,7 +177,8 @@ function Automatic(props: Props) {
   );
 }
 
-function House({
+export function House({
+  atlases,
   plan,
   scenes,
   active,
@@ -237,6 +260,7 @@ function House({
         levels: visible,
         active,
         detail,
+        atlases,
         partners,
         photos: display.current.photos,
         test,
@@ -253,7 +277,7 @@ function House({
     } catch {
       setFailed(true);
     }
-  }, [visible, active, plan, scenes, failed, options.length, test, detail, partners]);
+  }, [visible, active, plan, scenes, failed, options.length, test, detail, partners, atlases]);
   useLayoutEffect(() => {
     api.current?.setPhotos(photos);
   }, [photos]);

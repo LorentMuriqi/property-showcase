@@ -1,4 +1,5 @@
 import * as T from "three";
+import { chart, type Atlas, type Patch } from "./atlas";
 import { getAuraDeviceProfile } from "../auraPerformance";
 import {
   area,
@@ -20,6 +21,7 @@ import { openings, type Opening } from "./openings";
 import { loadDepth, panorama } from "./media";
 
 type Input = {
+  atlases?: Record<string, Atlas>;
   container: HTMLDivElement;
   plan: Plan;
   scenes: MapScene[];
@@ -34,6 +36,7 @@ type Input = {
   fail: () => void;
 };
 type Job = {
+  shape: ReturnType<typeof shell>;
   room: Space;
   scene: MapScene;
   depth?: string;
@@ -89,6 +92,8 @@ function shell(points: XY[], height: number, gaps: Opening[]) {
     index: number[] = [],
     edges: number[] = [],
     trim: number[] = [];
+  const fullPanels: number[] = [],
+    cutPanels: number[] = [];
   const low: number[] = [],
     lower: number[] = [];
   for (let i = 0; i < p.length; i++) {
@@ -120,9 +125,11 @@ function shell(points: XY[], height: number, gaps: Opening[]) {
         b = z + dz * lo,
         c = x + dx * hi,
         d = z + dz * hi;
+      fullPanels.push(i + 1);
       quad(sides, edges, a, b, c, d, door ? header : 0, height);
       if (door) return;
       trim.push(a, 0.018, b, c, 0.018, d);
+      cutPanels.push(i + 1);
       quad(cut, cutIndices, a, b, c, d, 0, sill);
       const j = cap.length / 3,
         nx = (-0.055 * dz) / len,
@@ -159,10 +166,14 @@ function shell(points: XY[], height: number, gaps: Opening[]) {
   }
   const line = new T.BufferGeometry();
   line.setAttribute("position", new T.Float32BufferAttribute(trim, 3));
+  const full = wallMesh(sides, edges),
+    cropped = wallMesh(cut, cutIndices);
+  full.userData.panels = fullPanels;
+  cropped.userData.panels = cutPanels;
   return {
     base: triangles(surface, index),
-    sides: wallMesh(sides, edges),
-    cut: wallMesh(cut, cutIndices),
+    sides: full,
+    cut: cropped,
     cap: triangles(cap, capIndices),
     plinth: triangles(low, lower),
     trim: line,
@@ -427,6 +438,72 @@ function edgesBelow(m: ReturnType<typeof reliefMesh>, camera: Camera) {
   return g;
 }
 
+// Authored atlases are resolved only on opening the Dollhouse. They never
+// contain remote texture addresses or require any client-side depth work.
+async function readAtlas(asset: Atlas, budget: number) {
+  const el = new Image();
+  el.src = "data:image/webp;base64," + asset.image;
+  await el.decode();
+  if (el.naturalWidth !== asset.size || el.naturalHeight !== asset.size)
+    throw Error("Përmasat e teksturës nuk përputhen.");
+  if (asset.size <= budget) return el;
+  // Cap GPU allocation independently of the offline atlas resolution.
+  const reduced = document.createElement("canvas");
+  reduced.width = reduced.height = budget;
+  const ctx = reduced.getContext("2d")!;
+  ctx.imageSmoothingQuality = "high";
+  ctx.drawImage(el, 0, 0, budget, budget);
+  return reduced;
+}
+function bindAtlas(job: Job, asset: Atlas) {
+  const planes = chart(job.room, asset.blocks, asset.size);
+  const uv = (r: Patch, u: number, v: number) => [
+    (r.px + r.sw * u) / asset.size,
+    (r.py + r.sh * v) / asset.size,
+  ];
+  for (const geometry of [job.shape.base, job.shape.sides, job.shape.cut]) {
+    const points = geometry.getAttribute("position");
+    const coords: number[] = [];
+    for (let i = 0; i < points.count; i++) {
+      const plane = planes[geometry === job.shape.base ? 0 : geometry.userData.panels[Math.floor(i / 4)]];
+      const x = points.getX(i) - plane.x,
+        z = points.getZ(i) - plane.z;
+      coords.push(
+        ...uv(
+          plane,
+          (x * plane.ux + z * plane.uz) / plane.w,
+          (plane.horizontal ? z : points.getY(i)) / plane.h,
+        ),
+      );
+    }
+    geometry.setAttribute("uv", new T.Float32BufferAttribute(coords, 2));
+  }
+  if (!asset.blocks.length) return;
+  const pos: number[] = [],
+    coords: number[] = [],
+    index: number[] = [];
+  for (const r of planes.slice(1 + job.room.walls.length)) {
+    const j = pos.length / 3;
+    for (const [u, v] of [
+      [0, 0],
+      [1, 0],
+      [1, 1],
+      [0, 1],
+    ]) {
+      pos.push(
+        r.x + r.ux * u * r.w,
+        r.y + (r.horizontal ? 0 : v * r.h),
+        r.z + r.uz * u * r.w + (r.horizontal ? v * r.h : 0),
+      );
+      coords.push(...uv(r, u, v));
+    }
+    if (r.horizontal) index.push(j, j + 2, j + 1, j, j + 3, j + 2);
+    else index.push(j, j + 1, j + 2, j, j + 2, j + 3);
+  }
+  const g = triangles(pos, index);
+  g.setAttribute("uv", new T.Float32BufferAttribute(coords, 2));
+  return g;
+}
 export function renderHouse(input: Input) {
   const { container, levels, scenes, plan, active, report, onNavigate } = input;
   const profile = getAuraDeviceProfile();
@@ -533,7 +610,7 @@ export function renderHouse(input: Input) {
         }
         const spaceData = space(plan, l, room, source);
         if (spaceData)
-          jobs.push({ room: spaceData, scene: source, depth: room.depth, group, floor, walls, base });
+          jobs.push({ shape, room: spaceData, scene: source, depth: room.depth, group, floor, walls, base });
       }
       for (const s of scenes) {
         const p = plan.pins[s.id];
@@ -773,6 +850,32 @@ export function renderHouse(input: Input) {
         if (signal.aborted) return;
         if (photos) report("Po ngarkohen pamjet · " + (n + 1) + "/" + selected.length);
         try {
+          const atlas = input.atlases?.[j.scene.id];
+          if (atlas) {
+            const image = await readAtlas(atlas, Math.max(320, Math.floor(resolution / Math.SQRT2)));
+            if (signal.aborted) return;
+            const g = bindAtlas(j, atlas);
+            const texture = keep(new T.Texture(image));
+            texture.colorSpace = T.SRGBColorSpace;
+            texture.flipY = false;
+            texture.needsUpdate = true;
+            texture.anisotropy = small ? 1 : Math.min(4, renderer.capabilities.getMaxAnisotropy());
+            const mat = keep(new T.MeshBasicMaterial({ map: texture }));
+            j.material = mat;
+            if (photos) j.floor.material = j.walls.material = mat;
+            if (g) {
+              const item = new T.Mesh(keep(g), mat);
+              item.visible = photos;
+              item.userData.scene = j.scene.id;
+              j.group.add(item);
+              details.push(item);
+              targets.push(item);
+            }
+            ok++;
+            draw();
+            await new Promise(resolve => window.setTimeout(resolve, 16));
+            continue;
+          }
           const img = await panorama(j.scene, resolution, signal, low || total > 10);
           if (signal.aborted) return;
           const tex = keep(new T.CanvasTexture(img));

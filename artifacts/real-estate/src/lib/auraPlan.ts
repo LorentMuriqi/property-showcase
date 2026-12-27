@@ -12,6 +12,7 @@ export type Sheet = {
   parts: number;
 };
 export type Auto3D = {
+  r2?: { originals: number; tiled: number };
   roomSets?: number[][];
   approximate?: number;
   sheet?: Sheet;
