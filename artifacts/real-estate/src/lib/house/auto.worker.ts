@@ -267,7 +267,7 @@ async function work(job: Job) {
         peers.push({ camera: next, depth: second, rgb: colors.get(b)! });
       for (const [id, patch] of fields) {
         if (peers.length >= 5) break;
-        if (id === a || id === b) continue;
+        if (id === a || id === b || model.approximate?.includes(id)) continue;
         const pin = model.pins[id],
           rgb = colors.get(id);
         if (!pin || pin.floor !== level.floor || !rgb || !covers(room.polygon, pin.x, pin.y)) continue;

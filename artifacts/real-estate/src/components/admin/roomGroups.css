@@ -1,0 +1,108 @@
+.ar-groups {
+  margin-top: 14px;
+  border: 1px solid #9c855c48;
+  border-radius: 14px;
+  padding: 14px 16px;
+  min-width: 0;
+  background: #b6975206;
+  font-size: 13px;
+  line-height: 1.5;
+}
+.ar-row,
+.ar-summary strong,
+.ar-grid label {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+}
+.ar-row {
+  flex-wrap: wrap;
+}
+.ar-summary {
+  flex: 1 1 185px;
+}
+.ar-summary strong {
+  font-size: 15px;
+}
+.ar-summary strong svg {
+  color: #b68522;
+}
+.ar-groups p {
+  margin: 3px 0 0;
+}
+.ar-groups .ar-help {
+  margin-top: 9px;
+  opacity: 0.8;
+}
+.ar-groups .ar-warning {
+  margin-top: 8px;
+  border-left: 3px solid #c89840;
+  padding-left: 8px;
+}
+.aura-editor .ar-groups select {
+  width: auto;
+  min-width: 0;
+  max-width: 100%;
+}
+.ar-groups .ar-group-all {
+  border-color: #b98a32ad;
+  background: #d6a53b14;
+}
+.ar-detail {
+  margin-top: 13px;
+  border-top: 1px solid #9c855c44;
+  padding-top: 10px;
+}
+.ar-grid {
+  display: grid;
+  gap: 7px;
+  grid-template-columns: repeat(auto-fit, minmax(min(208px, 100%), 1fr));
+  overflow: auto;
+  max-height: 286px;
+  margin: 12px 0;
+}
+.ar-groups .ar-grid label {
+  display: flex;
+  flex-direction: row;
+  flex-wrap: nowrap;
+  gap: 8px;
+  min-width: 0;
+  border: 1px solid #8890954d;
+  border-radius: 9px;
+  padding: 10px;
+  cursor: pointer;
+}
+.ar-grid label span {
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+.ar-grid small {
+  white-space: nowrap;
+  margin-left: auto;
+  opacity: 0.8;
+}
+.ar-grid label.ar-checked {
+  background: #d2a14218;
+  border-color: #c89d40;
+}
+.aura-editor .ar-grid input[type="checkbox"] {
+  accent-color: #a27321;
+  width: 16px;
+  height: 16px;
+  min-height: 0;
+  flex: none;
+  margin: 0;
+  cursor: pointer;
+}
+@container (max-width:520px) {
+  .ar-groups {
+    padding: 12px;
+  }
+  .ar-summary {
+    flex-basis: 100%;
+  }
+  .ar-groups .ap-btn {
+    flex: 1 1 auto;
+  }
+}

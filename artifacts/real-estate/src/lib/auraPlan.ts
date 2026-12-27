@@ -12,6 +12,8 @@ export type Sheet = {
   parts: number;
 };
 export type Auto3D = {
+  roomSets?: number[][];
+  approximate?: number;
   sheet?: Sheet;
   legacyHouse?: boolean;
   v: 1;

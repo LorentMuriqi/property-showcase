@@ -14,10 +14,10 @@ import {
   type View,
 } from "./vision";
 
-type Capture = { id: number; x: number; z: number; offset: number; quality: number };
+import { fitPair, connectConfirmed, sharedOutline, type Capture } from "./roomFit";
 type Group = { source: View; views: Capture[]; x: number; z: number; angle: number; index: number };
 type Edge = { a: Group; b: Group; from: Capture; to: Capture; axis: number; reverse: number; weight: number };
-export type LayoutInput = { floors: string[]; pins: Plan["pins"]; links: Link[] };
+export type LayoutInput = { roomSets?: number[][]; floors: string[]; pins: Plan["pins"]; links: Link[] };
 export type Model = {
   v: 1;
   levels: Level[];
@@ -28,6 +28,7 @@ export type Model = {
   ai: number;
   stereo: number;
   unavailable?: boolean;
+  approximate?: number[];
   separate: number;
   used: number;
 };
@@ -58,10 +59,15 @@ function group(views: View[], cfg: LayoutInput, tick: (i: number) => void) {
   // agreement on only one feature cluster (e.g. two similar windows).
   const connections: Link[] = [],
     edges: MatchEdge[] = [];
+  const rooms = new Map<number, number[]>();
+  for (const ids of cfg.roomSets ?? []) for (const id of ids) rooms.set(id, ids);
   const linked = new Set(cfg.links.flatMap(l => [l.a + "/" + l.b, l.b + "/" + l.a]));
   const rank = new Map(views.map(v => [v, 0]));
-  for (const [i, v] of views.entries()) {
-    const pool = views.slice(0, i).map((t, k) => ({
+  // Keep registration independent of the scene order chosen for the tour.
+  // Preserve the original order below for navigation and room labels.
+  const ordered = views.slice().sort((a, b) => a.id - b.id);
+  for (const [i, v] of ordered.entries()) {
+    const pool = ordered.slice(0, i).map((t, k) => ({
       t,
       linked: linked.has(t.id + "/" + v.id),
       error: similarity(t, v).error,
@@ -71,10 +77,14 @@ function group(views: View[], cfg: LayoutInput, tick: (i: number) => void) {
       (a, b) =>
         Number(b.linked) - Number(a.linked) || a.error + Math.min(6, a.gap) - b.error - Math.min(6, b.gap),
     );
-    for (const { t, linked: hotspot, error, gap } of pool.slice(0, 7)) {
+    for (const { t, linked: hotspot, error, gap } of pool
+      .filter(entry => rooms.get(entry.t.id) === rooms.get(v.id))
+      .slice(0, 7)) {
       if (error > 39 && !hotspot && gap > 2) continue;
       const matches = correspondences(t, v);
-      const m = pair(t, v, matches);
+      const direct = pair(t, v, matches);
+      const m = direct ?? fitPair(t, v, matches, cfg.links);
+
       if (!m) {
         if (!hotspot && error < 35) {
           const link = throughDoor(t, v, matches);
@@ -82,10 +92,10 @@ function group(views: View[], cfg: LayoutInput, tick: (i: number) => void) {
         }
         continue;
       }
-      if (!covers(t.outline, m.dx, m.dz)) continue;
+      if (direct && !covers(t.outline, m.dx, m.dz)) continue;
       const yaw = turn(t.angle + m.yaw - v.angle);
       const [x, z] = rotate([-m.dx, -m.dz], -yaw);
-      if (!covers(v.outline, x, z)) continue;
+      if (direct && !covers(v.outline, x, z)) continue;
       const weight = (Math.min(145, m.support) * Math.min(1, m.span / 9)) / (1 + m.error * 18);
       edges.push(
         { a: t, b: v, dx: m.dx, dz: m.dz, yaw, weight },
@@ -96,7 +106,7 @@ function group(views: View[], cfg: LayoutInput, tick: (i: number) => void) {
     tick(i);
   }
   edges.sort((a, b) => b.weight - a.weight);
-  const free = new Set(views),
+  const free = new Set(ordered),
     groups: Group[] = [];
   // Central, well supported images supply the reference coordinates.
   const score = (a: View) => Math.log(1 + rank.get(a)!) + 0.5 * Math.min(2, ...a.sides) + a.sense;
@@ -115,13 +125,14 @@ function group(views: View[], cfg: LayoutInput, tick: (i: number) => void) {
         z: p.z + z,
         offset: turn(theta + e.yaw + e.b.angle),
         quality: e.weight,
+        approx: p.approx,
       };
     }
     for (;;) {
       const edge = edges.find(e => {
         if (!free.has(e.b) || !pos.has(e.a)) return false;
         const r = project(e);
-        if (!covers(source.outline, r.x, r.z)) return false;
+        if (Math.hypot(r.x, r.z) > Math.max(9, ...source.sides.map(s => s * 2.2))) return false;
         // Close a loop only when independent paths agree on the camera.
         for (const alt of edges) {
           if (alt === e || alt.b !== e.b || !pos.has(alt.a) || alt.weight < e.weight * 0.6) continue;
@@ -131,7 +142,15 @@ function group(views: View[], cfg: LayoutInput, tick: (i: number) => void) {
         }
         return true;
       });
-      if (!edge) break;
+      if (!edge) {
+        const confirmed = rooms.get(source.id);
+        if (!confirmed) break;
+        const join = connectConfirmed(pos, free, confirmed, cfg.links, cfg.pins);
+        if (!join) break;
+        pos.set(join.dest, join.pin);
+        free.delete(join.dest);
+        continue;
+      }
       pos.set(edge.b, project(edge));
       free.delete(edge.b);
     }
@@ -153,39 +172,14 @@ function group(views: View[], cfg: LayoutInput, tick: (i: number) => void) {
           a += weight * turn(q.offset - p.offset);
           w += weight;
         }
-        if (w > 0 && covers(source.outline, x / w, z / w)) {
+        if (w > 0 && Math.hypot(x / w - p.x, z / w - p.z) < 0.6) {
           p.x = x / w;
           p.z = z / w;
           p.offset = turn(p.offset + a / w);
         }
       }
     }
-    // Fit common structural planes. A single view through a window cannot
-    // drag an otherwise consistent wall far beyond the rest of the room.
-    let ref = source;
-    if (pos.size > 1 && source.outline.length === 4) {
-      const observations = Array.from(pos, ([view, c]) => {
-        const k = Math.round(turn(c.offset - view.angle) / Q);
-        return view.sides.map((_, i) => view.sides[(i - k + 8) % 4] + [-c.z, c.x, c.z, -c.x][i]);
-      });
-      const sides = source.sides.map((d, i) => {
-        const arr = observations
-          .map(row => row[i])
-          .filter(v => v > 0)
-          .sort((a, b) => a - b);
-        const mid = arr.length === 2 ? d : arr[arr.length >> 1];
-        const agree = arr.filter(x => Math.abs(x - mid) < Math.max(0.28, 0.13 * mid));
-        return agree.reduce((s, x) => s + x, 0) / agree.length;
-      });
-      const [a, b, c, d] = sides;
-      const outline: XY[] = [
-        [b, -a],
-        [b, c],
-        [-d, c],
-        [-d, -a],
-      ];
-      if (Array.from(pos.values()).every(p => covers(outline, p.x, p.z))) ref = { ...source, sides, outline };
-    }
+    const ref = sharedOutline(source, pos);
     groups.push({
       source: ref,
       views: [...pos.values()],
@@ -449,12 +443,13 @@ export function assemble(views: View[], cfg: LayoutInput, tick: (i: number) => v
         if (!covers(polygon, x, y)) continue;
         model.pins[c.id] = { x, y, floor, offset: round(wrap(((c.offset + g.angle) * 180) / Math.PI)) };
         list.push(c);
+        if (c.approx) (model.approximate ??= []).push(c.id);
         model.used++;
       }
       if (!model.pins[g.source.id]) continue;
       level.rooms.push({ scene: g.source.id, polygon });
       const pair = list
-        .filter(c => Math.hypot(c.x, c.z) >= 0.2 && Math.hypot(c.x, c.z) <= 3.75)
+        .filter(c => !c.approx && Math.hypot(c.x, c.z) >= 0.2 && Math.hypot(c.x, c.z) <= 3.75)
         .sort((a, b) => b.quality - a.quality)[0];
       if (pair) pairs.push([g.source.id, pair.id]);
     }

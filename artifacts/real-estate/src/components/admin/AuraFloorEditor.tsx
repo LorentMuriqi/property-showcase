@@ -27,6 +27,7 @@ import {
   type Plan,
 } from "@/lib/auraPlan";
 import { saveTourPlan } from "@/lib/auraPlanStore";
+import { RoomGroups, cleanRoomSets } from "./RoomGroups";
 import AuraFloorBoard from "@/components/AuraFloorBoard";
 import "./auraFloorEditor.css";
 
@@ -45,9 +46,12 @@ type XY = { x: number; y: number };
 
 // A local invalidation stamp, independent of the saved plan revision.
 // Rebuilding a model must not itself trigger a second build.
-function autoStamp(scenes: MapScene[], plan: Plan) {
+function autoStamp(scenes: MapScene[], plan: Plan, sets: number[][]) {
   const source = JSON.stringify([
     5,
+    // Keep existing projects untouched until a rebuild, a scene update,
+    // or explicit confirmation of a group.
+    ...(sets.length ? [sets] : []),
     plan.floors.map(f => f.id),
     scenes.map(s => [
       s.id,
@@ -237,7 +241,7 @@ export const AuraFloorEditor = memo(function AuraFloorEditor({
   const [pending, setPending] = useState<"scan" | "write" | null>(null);
   const [note, setNote] = useState("");
   const [preview, showPreview] = useState(false);
-  type Choice = { flat: boolean; volume: boolean; force?: boolean };
+  type Choice = { roomSets?: number[][]; flat: boolean; volume: boolean; force?: boolean };
   const [intent, setIntent] = useState<Choice>();
   const [retry, setRetry] = useState<Choice>();
   const [progress, track] = useState({ flat: 0, volume: 0 });
@@ -254,7 +258,11 @@ export const AuraFloorEditor = memo(function AuraFloorEditor({
   const flat =
     sheet?.enabled ??
     (volume && !stored?.floors.some(f => f.image) && !Object.keys(stored?.pins ?? {}).length);
-  const stamp = useMemo(() => (stored ? autoStamp(scenes, stored) : ""), [scenes, stored]);
+  const groups = useMemo(
+    () => (stored ? cleanRoomSets(stored, scenes, stored.auto3d?.roomSets) : []),
+    [stored, scenes],
+  );
+  const stamp = useMemo(() => (stored ? autoStamp(scenes, stored, groups) : ""), [scenes, stored, groups]);
   const started = useRef("");
   const latest = useRef(stamp);
   latest.current = stamp;
@@ -295,6 +303,7 @@ export const AuraFloorEditor = memo(function AuraFloorEditor({
       );
       try {
         const { buildAuto } = await import("@/lib/house/autoBuild");
+        const sets = choice.roomSets ? cleanRoomSets(stored, scenes, choice.roomSets) : groups;
         const next = await buildAuto(
           {
             memo: memo.current,
@@ -302,7 +311,8 @@ export const AuraFloorEditor = memo(function AuraFloorEditor({
             client,
             owner,
             plan: stored,
-            stamp,
+            stamp: autoStamp(scenes, stored, sets),
+            roomSets: sets,
             enable: choice.volume,
             map: choice.flat,
             force: choice.force,
@@ -350,7 +360,7 @@ export const AuraFloorEditor = memo(function AuraFloorEditor({
         }
       }
     },
-    [scenes, client, owner, stored, stamp, saving, draft, legacy, onSaved],
+    [scenes, client, owner, stored, stamp, saving, draft, legacy, onSaved, groups],
   );
   useEffect(() => {
     if (blocked || pending || halted.current === stamp || (!resume.current && !staleMap && !staleModel))
@@ -481,9 +491,15 @@ export const AuraFloorEditor = memo(function AuraFloorEditor({
         <div className="ap-sources">
           {rows.map(({ id, name, button, enabled: live, status, icon: Icon, change, ready }) => {
             const building =
-              !!pending && !!intent?.[id] && !!scenes.length && (intent.force || !ready || !live);
+              !!pending &&
+              !!intent?.[id] &&
+              !!scenes.length &&
+              (intent.force || intent.roomSets !== undefined || !ready || !live);
             const interrupted =
-              !pending && !!retry?.[id] && !!scenes.length && (retry.force || !ready || !live);
+              !pending &&
+              !!retry?.[id] &&
+              !!scenes.length &&
+              (retry.force || retry.roomSets !== undefined || !ready || !live);
             const pct = building || interrupted ? Math.min(99, progress[id]) : live && ready ? 100 : null;
             const progressText = interrupted
               ? "Pa ruajtur"
@@ -620,6 +636,16 @@ export const AuraFloorEditor = memo(function AuraFloorEditor({
           )}
         </div>
       </div>
+      {stored && !draft && scenes.length > 1 && (volume || enabledFlat) && (
+        <RoomGroups
+          key={stored.rev}
+          plan={stored}
+          scenes={scenes}
+          sets={groups}
+          busy={locked}
+          change={roomSets => void run({ flat: enabledFlat, volume, roomSets })}
+        />
+      )}
       {preview && enabledFlat && sheet?.data && stored && (
         <Suspense fallback={<p>Po hapet plani…</p>}>
           <AutoPreview key={stored.rev} plan={stored} active={null} scenes={scenes} editor />

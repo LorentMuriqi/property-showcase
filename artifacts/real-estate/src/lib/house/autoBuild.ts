@@ -8,6 +8,7 @@ import type { Patches } from "./inference";
 export type Memo = Map<string, Patches>;
 export type Progress = { flat: number; volume: number };
 export type BuildParams = {
+  roomSets: number[][];
   map?: boolean;
   force?: boolean;
   progress?: (value: Progress) => void;
@@ -38,7 +39,12 @@ function uuid() {
 async function analyse(p: BuildParams, signal: AbortSignal, report: Report): Promise<Model> {
   const { plan, scenes } = p;
   const count = scenes.length;
-  const cfg: LayoutInput = { floors: plan.floors.map(f => f.id), pins: plan.pins, links: [] };
+  const cfg: LayoutInput = {
+    roomSets: p.roomSets,
+    floors: plan.floors.map(f => f.id),
+    pins: plan.pins,
+    links: [],
+  };
 
   const byId = new Map(scenes.map(s => [s.id, s]));
   for (const scene of scenes)
@@ -176,6 +182,7 @@ async function analyse(p: BuildParams, signal: AbortSignal, report: Report): Pro
     return result;
   }
   try {
+    const grouped = new Set(p.roomSets.flat());
     let found = 0;
     for (const [i, s] of scenes.entries()) {
       scanIndex = i;
@@ -184,6 +191,12 @@ async function analyse(p: BuildParams, signal: AbortSignal, report: Report): Pro
       try {
         const r = await read(s);
 
+        if (!r.accepted && grouped.has(s.id))
+          throw Error(
+            "Analiza e pikës " +
+              (i + 1) +
+              " nuk dha një panoramë të vlefshme. Kontrollo foton dhe provo përsëri.",
+          );
         found += Number(r.accepted);
         photo(1);
       } catch (e) {
@@ -215,6 +228,10 @@ async function analyse(p: BuildParams, signal: AbortSignal, report: Report): Pro
         depthStep(1);
       }
     const model = await request<Model>({ type: "done" });
+    for (const ids of p.roomSets) {
+      if (ids.some(id => !model.pins[id]))
+        throw Error("Nuk u vendosën të gjitha pikat e dhomës. Ruajtja u ndal.");
+    }
     if (!model.levels.length) throw Error("Nuk u verifikua asnjë hapësirë.");
     if (model.levels.length > 100) throw Error("Mund të ruhen deri në 100 kate në një tur.");
     if (model.levels.some(l => l.rooms.length > 256)) throw Error("Modeli tejkalon 256 dhoma për kat.");
@@ -315,6 +332,9 @@ export async function buildAuto(p: BuildParams, signal: AbortSignal, report: Rep
     : old && hasPhotos
       ? { ...old, enabled: enable }
       : blank;
+  if (p.roomSets.length) auto3d.roomSets = p.roomSets;
+  else delete auto3d.roomSets;
+  if (layout) auto3d.approximate = layout.approximate?.length ?? 0;
   if (!enable && (old?.legacyHouse || (!old && plan.house?.enabled))) auto3d.legacyHouse = true;
   if (needSheet && layout) {
     report("Po përgatis planin vektorial…");
