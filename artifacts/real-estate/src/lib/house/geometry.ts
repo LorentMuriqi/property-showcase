@@ -211,7 +211,7 @@ export function backproject(c: Camera, u: number, v: number, d: number): [number
 }
 // Turn registered range samples into a discontinuity-aware mesh. Keep measured
 // surfaces in front of the room shell. Reject triangles across occlusions.
-export function reliefMesh(room: Space, map: Depth, cols: number) {
+export function reliefMesh(room: Space, map: Depth, cols: number, continuous = false) {
   const w = Math.min(cols, map.width),
     h = w / 2;
   const verts: number[] = [],
@@ -244,8 +244,11 @@ export function reliefMesh(room: Space, map: Depth, cols: number) {
   function face(a: number, b: number, c: number) {
     if (a < 0 || b < 0 || c < 0) return;
     const low = Math.min(dists[a], dists[b], dists[c]);
-    if (Math.max(dists[a], dists[b], dists[c]) - low > Math.max(0.11, low * Math.min(0.18, (TAU / w) * 5.25)))
-      return;
+    const gap = Math.max(dists[a], dists[b], dists[c]) - low;
+    const limit = continuous
+      ? Math.min(0.57, 0.2 * low)
+      : Math.max(0.11, low * Math.min(0.18, (TAU / w) * 5.25));
+    if (gap > limit) return;
     tri.push(a, b, c);
   }
   for (let i = 0; i < h - 1; i++)
@@ -254,8 +257,16 @@ export function reliefMesh(room: Space, map: Depth, cols: number) {
         b = a + 1,
         c = a + w + 1,
         d = c + 1;
-      face(idx[a], idx[c], idx[b]);
-      face(idx[b], idx[c], idx[d]);
+      // Track the shallower diagonal at occlusions and along silhouettes.
+      const ad = idx[a] >= 0 && idx[d] >= 0 ? Math.abs(dists[idx[a]] - dists[idx[d]]) : Infinity;
+      const bc = idx[b] >= 0 && idx[c] >= 0 ? Math.abs(dists[idx[b]] - dists[idx[c]]) : Infinity;
+      if (continuous && ad < bc) {
+        face(idx[a], idx[c], idx[d]);
+        face(idx[a], idx[d], idx[b]);
+      } else {
+        face(idx[a], idx[c], idx[b]);
+        face(idx[b], idx[c], idx[d]);
+      }
     }
   return { vertices: new Float32Array(verts), indices: tri };
 }

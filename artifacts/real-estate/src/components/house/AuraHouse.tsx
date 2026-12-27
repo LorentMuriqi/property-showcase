@@ -33,10 +33,15 @@ export default function AuraHouse(props: Props) {
   return <Automatic key={info.key} {...props} />;
 }
 
+type AutomaticData = {
+  detail: Record<string, string>;
+  partners: Record<string, number>;
+  sections: Record<string, number>;
+};
 function Automatic(props: Props) {
   const { plan, scenes, close } = props;
   const flag = plan.auto3d!;
-  const [loaded, setLoaded] = useState<{ plan: Plan; detail: Record<string, string> }>();
+  const [loaded, setLoaded] = useState<{ plan: Plan } & AutomaticData>();
   const [failed, fail] = useState(false);
   const [retry, again] = useState(0);
   const init = useRef({ flag, plan, scenes });
@@ -75,7 +80,9 @@ function Automatic(props: Props) {
       if (!synthetic) throw Error();
       const h = houseData(synthetic);
       if (!h.levels.some(l => l.rooms.length)) throw Error();
-      const detail: Record<string, string> = {};
+      const detail: Record<string, string> = {},
+        partners: Record<string, number> = {},
+        sections: Record<string, number> = {};
       for (const l of h.levels)
         for (const r of l.rooms) {
           // Automatic captures contain no external URLs. Only scene IDs
@@ -83,8 +90,19 @@ function Automatic(props: Props) {
           delete r.depth;
           const s = data.detail?.[r.scene];
           if (typeof s === "string" && s.length <= 180000) detail[r.scene] = s;
+          const part = data.sections?.[r.scene];
+          if (Number.isSafeInteger(part) && part >= 0 && part < 256) sections[r.scene] = part;
+          const id = data.partners?.[r.scene];
+          if (!Number.isSafeInteger(id) || id === r.scene || !detail[r.scene]) continue;
+          const p = synthetic.pins[id];
+          if (!p || p.floor !== l.floor || !covers(r.polygon, p.x, p.y)) continue;
+          const stereo = data.detail?.[id];
+          if (typeof stereo === "string" && stereo && stereo.length <= 180000) {
+            detail[id] = stereo;
+            partners[r.scene] = id;
+          }
         }
-      setLoaded({ plan: { ...synthetic, house: h }, detail });
+      setLoaded({ plan: { ...synthetic, house: h }, detail, partners, sections });
     }
     void load()
       .catch(() => {
@@ -96,7 +114,7 @@ function Automatic(props: Props) {
       abort.abort();
     };
   }, [retry]);
-  if (loaded) return <House {...props} plan={loaded.plan} detail={loaded.detail} />;
+  if (loaded) return <House {...props} {...loaded} />;
   return (
     <div
       role="dialog"
@@ -145,12 +163,42 @@ function House({
   test,
   editor,
   detail,
-}: Props & { detail?: Record<string, string> }) {
-  const levels = useMemo(() => houseData(plan).levels.filter(l => l.rooms.length), [plan]);
-  const [level, setLevel] = useState(
-    () => levels.find(l => l.floor === plan.pins[active]?.floor)?.floor ?? levels[0]?.floor ?? "",
+  partners,
+  sections,
+}: Props & Partial<AutomaticData>) {
+  // Disconnected sweeps do not have a common coordinate system. Keep them
+  // navigable as sections of the floor. Do not change the saved 2D plan.
+  const levels = useMemo(
+    () =>
+      houseData(plan).levels.flatMap(l => {
+        const groups = new Map<number, typeof l.rooms>();
+        for (const r of l.rooms) {
+          const key = sections?.[r.scene] ?? 0;
+          if (!groups.has(key)) groups.set(key, []);
+          groups.get(key)!.push(r);
+        }
+        const name = plan.floors.find(f => f.id === l.floor)?.name ?? "";
+        return Array.from(groups.values(), (rooms, i) => ({
+          value: groups.size > 1 ? l.floor + "/" + i : l.floor,
+          split: groups.size > 1,
+          label: groups.size > 1 ? name + " · Pjesa " + (i + 1) : name,
+          data: { ...l, rooms },
+        }));
+      }),
+    [plan, sections],
   );
-  const visible = useMemo(() => levels.filter(l => !level || l.floor === level), [levels, level]);
+  const here = plan.pins[active];
+  const current =
+    levels.find(
+      l => here && l.data.floor === here.floor && l.data.rooms.some(r => covers(r.polygon, here.x, here.y)),
+    )?.value ??
+    levels[0]?.value ??
+    "";
+  const [level, setLevel] = useState(current);
+  const visible = useMemo(
+    () => levels.filter(l => !level || l.value === level).map(l => l.data),
+    [levels, level],
+  );
   const [photos, setPhotos] = useState(
     () => editor || !(navigator as Navigator & { connection?: { saveData?: boolean } }).connection?.saveData,
   );
@@ -185,6 +233,7 @@ function House({
         levels: visible,
         active,
         detail,
+        partners,
         photos,
         test,
         onNavigate: id => callbacks.current.go(id),
@@ -199,7 +248,7 @@ function House({
     } catch {
       setFailed(true);
     }
-  }, [visible, active, plan, scenes, photos, failed, options.length, test, detail]);
+  }, [visible, active, plan, scenes, photos, failed, options.length, test, detail, partners]);
   useEffect(() => {
     const root = wrap.current;
     if (!root) return;
@@ -265,10 +314,10 @@ function House({
         <strong>Dollhouse 3D</strong>
         <label className="ah-select">
           <select aria-label="Kati në 3D" value={level} onChange={e => setLevel(e.target.value)}>
-            {levels.length > 1 && <option value="">Të gjitha katet</option>}
+            {levels.length > 1 && !levels.some(l => l.split) && <option value="">Të gjitha katet</option>}
             {levels.map(l => (
-              <option key={l.floor} value={l.floor}>
-                {plan.floors.find(f => f.id === l.floor)?.name}
+              <option key={l.value} value={l.value}>
+                {l.label}
               </option>
             ))}
           </select>
@@ -367,7 +416,7 @@ function House({
           aria-label="Kati aktual"
           title="Kati aktual"
           onClick={() => {
-            setLevel(levels.find(l => l.floor === plan.pins[active]?.floor)?.floor ?? levels[0]?.floor ?? "");
+            setLevel(current);
             api.current?.reset();
           }}
         >

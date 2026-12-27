@@ -1,25 +1,27 @@
-import { neural, type Engine } from "./inference";
+import { fuse, thumbnail, type Observation } from "./fusion";
+import { neural, predict, profile, type Patches, type Engine } from "./inference";
 import { scan, type Frame, type View } from "./vision";
 import { assemble, type LayoutInput, type Model } from "./assemble";
 import { stereo, type Grey } from "./stereo";
-import { roomDepth, space, camera, reliefMesh, type Space, type Depth } from "./geometry";
+import { covers, roomDepth, space, camera, reliefMesh, type Space, type Depth } from "./geometry";
 import type { Plan, MapScene } from "../auraPlan";
 
 // A single worker per build. No browser globals, remote inference, keys or
 // scene URLs in this process. Transfer one resized panorama at a time.
 type Job =
-  | { type: "scan" | "refill"; frame: Frame }
+  | { type: "scan" | "refill"; frame: Frame; engine: Engine; prediction?: Patches }
   | { type: "layout"; config: LayoutInput }
   | {
       type: "depth";
       a: number;
       b?: number;
       engine: Engine;
-      cached?: { data: string; ai: boolean; stereo: boolean };
     }
   | { type: "done" };
 const views: View[] = [],
   cache = new Map<number, Frame>();
+const fields = new Map<number, Patches>(),
+  colors = new Map<number, Uint8Array>();
 let unavailable = false;
 let model: Model | undefined;
 const post = (payload: unknown) => self.postMessage(payload);
@@ -50,18 +52,38 @@ function pack(shape: Space, d: Depth, source: Grey) {
         Math.floor((((i % w) + 0.5) * source.width) / w)
     ];
   // Close small, photometrically consistent gaps between stereo matches.
-  for (let step = 0; step < 3; step++) {
+  for (let step = 0; step < 2; step++) {
     const prev = fg.slice();
     for (let i = 2 * w; i < w * (h - 2); i++) {
       if (prev[i]) continue;
       const near: number[] = [];
       const c = luma(i);
+      // Require support on both sides of a gap, never dilate texture
+      // beyond the silhouette onto the wall behind it.
+      let minX = 2,
+        maxX = -2,
+        minY = 2,
+        maxY = -2;
       for (let dy = -2; dy <= 2; dy++)
         for (let dx = -2; dx <= 2; dx++) {
           const j = i - (i % w) + dy * w + (((i % w) + dx + w) % w);
-          if (prev[j] > 0 && Math.abs(luma(j) - c) < 21) near.push(prev[j]);
+          if (prev[j] > 0 && Math.abs(luma(j) - c) < 21) {
+            near.push(prev[j]);
+            minX = Math.min(minX, dx);
+            maxX = Math.max(maxX, dx);
+            minY = Math.min(minY, dy);
+            maxY = Math.max(maxY, dy);
+          }
         }
-      if (near.length < 6) continue;
+      if (
+        near.length < 6 ||
+        minX > 0 ||
+        maxX < 0 ||
+        minY > 0 ||
+        maxY < 0 ||
+        !((minX < 0 && maxX > 0) || (minY < 0 && maxY > 0))
+      )
+        continue;
       near.sort((a, b) => a - b);
       const mid = near[near.length >> 1];
       if (
@@ -70,6 +92,68 @@ function pack(shape: Space, d: Depth, source: Grey) {
       )
         fg[i] = mid;
     }
+  }
+  // Stabilise depth on locally smooth patches in inverse metres. Leave a
+  // depth jump intact when a strong image edge coincides with it.
+  for (let iter = 0; iter < 3; iter++) {
+    const raw = fg.slice();
+    for (let i = w; i < fg.length - w; i++) {
+      if (!raw[i]) continue;
+      let sum = 0,
+        weight = 0;
+      const c = luma(i);
+      for (let dy = -1; dy <= 1; dy++)
+        for (let dx = -1; dx <= 1; dx++) {
+          const j = i - (i % w) + dy * w + (((i % w) + dx + w) % w);
+          const d = raw[j];
+          if (!d) continue;
+          const jump = Math.abs(d - raw[i]) / raw[i],
+            contrast = Math.abs(luma(j) - c);
+          if (jump > 0.25 || (jump > 0.1 && contrast > 28)) continue;
+          const k = 1 / (1 + (contrast * contrast) / 900 + jump * jump * 54);
+          sum += k / d;
+          weight += k;
+        }
+      fg[i] = Math.min(weight / sum, ref.meters[i] - 0.11);
+    }
+  }
+  // Only keep connected evidence. Do not use a small number of errant
+  // disparity samples to lift a floating shard off a wall.
+  const seen = new Uint8Array(w * h),
+    queue = new Int32Array(w * h);
+  for (let i = 0; i < fg.length; i++) {
+    if (seen[i] || !fg[i]) continue;
+    let count = 1;
+    queue[0] = i;
+    seen[i] = 1;
+    for (let k = 0; k < count; k++) {
+      const j = queue[k],
+        x = j % w;
+      for (const n of [x ? j - 1 : j + w - 1, x === w - 1 ? j - w + 1 : j + 1, j - w, j + w]) {
+        if (!fg[n] || seen[n] || Math.abs(fg[n] - fg[j]) > Math.max(0.12, 0.135 * fg[j])) continue;
+        queue[count++] = n;
+        seen[n] = 1;
+      }
+    }
+    let minY = Infinity,
+      maxY = -Infinity,
+      clearance = 0;
+    for (let j = 0; j < count; j++) {
+      const n = queue[j],
+        dist = fg[n],
+        p = (0.5 - (Math.floor(n / w) + 0.5) / h) * Math.PI;
+      const y = shape.camera.y + dist * Math.sin(p);
+      minY = Math.min(minY, y);
+      maxY = Math.max(maxY, y);
+      clearance = Math.max(clearance, ref.meters[n] - dist);
+    }
+    if (
+      count < 28 ||
+      maxY < 0.23 ||
+      (minY > shape.camera.y - 0.1 && count < 115) ||
+      (clearance < 0.32 && count < 65)
+    )
+      for (let j = 0; j < count; j++) fg[queue[j]] = 0;
   }
   let bytes = "";
   for (let i = 0; i < w * h; i++)
@@ -84,19 +168,34 @@ function pack(shape: Space, d: Depth, source: Grey) {
 const scene = (id: number): MapScene => ({ id, title: "", hotspots: [] });
 async function work(job: Job) {
   if (job.type === "scan" || job.type === "refill") {
+    let field = job.prediction ?? fields.get(job.frame.id);
+    if (!field && !unavailable) {
+      try {
+        field = await predict(job.engine, job.frame, face => post({ face }));
+      } catch {
+        unavailable = true;
+      }
+    }
+    if (field) {
+      fields.delete(job.frame.id);
+      fields.set(job.frame.id, field);
+      if (fields.size > 72) fields.delete(fields.keys().next().value!);
+    }
     if (job.type === "scan") {
-      const view = scan(job.frame);
+      const view = scan(job.frame, field ? profile(field) : undefined);
       if (!view) return { accepted: false };
       views.push(view);
-      remember(job.frame);
-      return { accepted: true, hash: view.hash };
     }
+    colors.delete(job.frame.id);
+    colors.set(job.frame.id, thumbnail(job.frame));
+    if (colors.size > 48) colors.delete(colors.keys().next().value!);
     remember(job.frame);
-    return { accepted: true };
+    return { accepted: true, prediction: job.prediction ? undefined : field };
   }
   if (job.type === "layout") {
     const out = assemble(views, job.config, n => post({ step: n, total: views.length }));
     model = out.model;
+    if (unavailable) model.unavailable = true;
     views.length = 0;
     return {
       jobs: model.levels
@@ -108,14 +207,6 @@ async function work(job: Job) {
   if (job.type === "done") return model;
   if (job.type !== "depth") throw Error("Veprim i panjohur.");
   const { a, b } = job;
-  if (job.cached) {
-    model.detail[a] = job.cached.data;
-    model.ai += Number(job.cached.ai);
-    model.stereo += Number(job.cached.stereo);
-    return {};
-  }
-  const beforeAi = model.ai,
-    beforeStereo = model.stereo;
   const missing = (b == null ? [a] : [a, b]).filter(id => !cache.has(id));
   if (missing.length) return { missing };
   const level = model.levels.find(l => l.floor === model!.pins[a]?.floor);
@@ -128,17 +219,16 @@ async function work(job: Job) {
   const frame = cache.get(a)!,
     ref = grey(frame);
   let depth: Depth | undefined;
-  if (!unavailable) {
-    try {
-      const result = await neural(job.engine, frame, shape, face => post({ face }));
-      if (result.count > 0) {
-        depth = result.depth;
-        model.ai++;
-      }
-    } catch {
-      unavailable = true;
-      model.unavailable = true;
-    }
+  const primary = fields.get(a);
+  if (primary) {
+    const result = neural(primary, shape);
+    if (result.count > 0) depth = result.depth;
+  }
+  let second: Depth | undefined;
+  if (next && b != null && fields.has(b)) {
+    const alt = { ...shape, camera: next, id: b };
+    const result = neural(fields.get(b)!, alt);
+    if (result.count > 0) second = result.depth;
   }
   if (next && b != null) {
     const sample = await stereo(
@@ -165,12 +255,44 @@ async function work(job: Job) {
     }
   }
   if (depth) {
+    const peers: Observation[] = [];
+    const picture = colors.get(a);
+    if (primary && picture) {
+      if (next && b != null && second && colors.has(b))
+        peers.push({ camera: next, depth: second, rgb: colors.get(b)! });
+      for (const [id, patch] of fields) {
+        if (peers.length >= 5) break;
+        if (id === a || id === b) continue;
+        const pin = model.pins[id],
+          rgb = colors.get(id);
+        if (!pin || pin.floor !== level.floor || !rgb || !covers(room.polygon, pin.x, pin.y)) continue;
+        const view = camera(plan, level, scene(id));
+        if (!view || peers.some(t => Math.hypot(view.x - t.camera.x, view.z - t.camera.z) < 0.25)) continue;
+        const distance = Math.hypot(shape.camera.x - view.x, shape.camera.z - view.z);
+        if (distance < 0.25 || distance > 5.25) continue;
+        const observation = neural(patch, { ...shape, camera: view, id });
+        if (observation.count) peers.push({ camera: view, rgb, depth: observation.depth });
+      }
+      fuse(shape, depth, picture, peers);
+    }
     const data = pack(shape, depth, ref);
     if (data) {
       model.detail[a] = data;
-      if (!unavailable)
-        return { memo: { data, ai: model.ai > beforeAi, stereo: model.stereo > beforeStereo } };
+      if (primary) model.ai++;
+      if (next && b != null && second) {
+        const other = pack({ ...shape, camera: next, id: b }, second, grey(cache.get(b)!));
+        if (other) {
+          model.detail[b] = other;
+          model.partners[a] = b;
+        }
+      }
     }
+  }
+  fields.delete(a);
+  colors.delete(a);
+  if (b != null) {
+    fields.delete(b);
+    colors.delete(b);
   }
   return {};
 }

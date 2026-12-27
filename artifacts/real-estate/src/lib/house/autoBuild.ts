@@ -3,7 +3,8 @@ import type { Model, LayoutInput } from "./assemble";
 import { panorama } from "./media";
 import { supabase } from "../supabase";
 
-export type Memo = Map<string, { data: string; ai: boolean; stereo: boolean }>;
+import type { Patches } from "./inference";
+export type Memo = Map<string, Patches>;
 export type BuildParams = {
   owner: string;
   client: boolean;
@@ -33,7 +34,7 @@ async function analyse(p: BuildParams, signal: AbortSignal, report: Report): Pro
   const { plan, scenes } = p;
   const count = scenes.length;
   const cfg: LayoutInput = { floors: plan.floors.map(f => f.id), pins: plan.pins, links: [] };
-  const hashes = new Map<number, string>();
+
   const byId = new Map(scenes.map(s => [s.id, s]));
   for (const scene of scenes)
     for (const l of scene.hotspots ?? []) {
@@ -44,6 +45,7 @@ async function analyse(p: BuildParams, signal: AbortSignal, report: Report): Pro
           a: scene.id,
           b: id,
           yaw: l.yaw,
+          pitch: (l as { pitch?: number }).pitch,
           target: target != null && Number.isFinite(target) ? target : undefined,
         });
     }
@@ -55,7 +57,12 @@ async function analyse(p: BuildParams, signal: AbortSignal, report: Report): Pro
     module: new URL("./engine/ort-wasm-simd-threaded.mjs", import.meta.url).href,
     wasm: new URL("./engine/ort-wasm-simd-threaded.wasm", import.meta.url).href,
     weights: new URL("./engine/depth-v2-q8.bin", import.meta.url).href,
-    size: memory <= 2 || navigator.hardwareConcurrency <= 2 ? 196 : 252,
+    size:
+      memory <= 2 || navigator.hardwareConcurrency <= 2
+        ? 196
+        : memory >= 4 && navigator.hardwareConcurrency >= 4
+          ? 322
+          : 252,
   };
   let current = "";
   const worker = new Worker(new URL("./auto.worker.ts", import.meta.url), { type: "module" });
@@ -118,21 +125,36 @@ async function analyse(p: BuildParams, signal: AbortSignal, report: Report): Pro
     check(signal);
     const pixels = canvas.getContext("2d")!.getImageData(0, 0, width, width / 2).data;
     canvas.width = canvas.height = 1;
-    return request<{ accepted: boolean; hash?: string }>(
+    let h1 = 5381,
+      h2 = 19;
+    for (let i = 0; i < pixels.length; i += 4) {
+      h1 = Math.imul(33, h1) ^ (pixels[i] + (pixels[i + 1] << 8));
+      h2 = Math.imul(65599, h2) ^ pixels[i + 2];
+    }
+    const key = [h1, h2, engine.size].join("/");
+    const result = await request<{ accepted: boolean; prediction?: Patches }>(
       {
         type: refill ? "refill" : "scan",
+        engine,
+        prediction: p.memo.get(key),
         frame: { id: scene.id, floor: plan.pins[scene.id]?.floor ?? cfg.floors[0], width, pixels },
       },
       [pixels.buffer],
     );
+    if (result.prediction) {
+      p.memo.set(key, result.prediction);
+      if (p.memo.size > (memory <= 2 ? 24 : 72)) p.memo.delete(p.memo.keys().next().value!);
+    }
+    return result;
   }
   try {
     let found = 0;
     for (const [i, s] of scenes.entries()) {
-      report("Po analizoj panoramat · " + (i + 1) + "/" + count);
+      current = "Po analizoj panoramat · " + (i + 1) + "/" + count;
+      report(current);
       try {
         const r = await read(s);
-        if (r.hash) hashes.set(s.id, r.hash);
+
         found += Number(r.accepted);
       } catch (e) {
         check(signal);
@@ -148,20 +170,8 @@ async function analyse(p: BuildParams, signal: AbortSignal, report: Report): Pro
     for (const [i, { a, b }] of jobs.entries()) {
       current = "Thellësia 3D · " + (i + 1) + "/" + jobs.length;
       report(current);
-      // A hotspot edit can move the room but cannot change its local
-      // radial depth. Retain only successful derived samples in the current
-      // editor, never the source images or any per-user persistent cache.
-      const key = [hashes.get(a), b == null ? "" : hashes.get(b), engine.size].join("/");
-      const cached = p.memo.get(key);
       for (let attempt = 0; attempt < 3; attempt++) {
-        const { missing, memo } = await request<{
-          missing?: number[];
-          memo?: { data: string; ai: boolean; stereo: boolean };
-        }>({ type: "depth", a, b, engine, cached });
-        if (memo) {
-          p.memo.set(key, memo);
-          if (p.memo.size > 96) p.memo.delete(p.memo.keys().next().value!);
-        }
+        const { missing } = await request<{ missing?: number[] }>({ type: "depth", a, b, engine });
         if (!missing?.length) break;
         for (const id of missing) await read(byId.get(id)!, true);
       }
@@ -169,6 +179,8 @@ async function analyse(p: BuildParams, signal: AbortSignal, report: Report): Pro
     const model = await request<Model>({ type: "done" });
     if (!model.levels.length) throw Error("Nuk u verifikua asnjë hapësirë 3D.");
     if (model.levels.some(l => l.rooms.length > 256)) throw Error("Modeli tejkalon 256 dhoma për kat.");
+    if (JSON.stringify(model).length > 11900000)
+      throw Error("Modeli 3D tejkalon kufirin e ruajtjes. Ndaje turin në pjesë më të vogla.");
     return model;
   } finally {
     worker.terminate();
@@ -192,6 +204,12 @@ export async function buildAuto(p: BuildParams, signal: AbortSignal, report: Rep
     )
   ) {
     model = await analyse(p, signal, report);
+    if (model.unavailable && (!model.stereo || !!active?.key))
+      throw Error(
+        "Nuk u hap motori i thellësisë. Kontrollo skedarët te engine dhe rifresko faqen. Modeli i ruajtur nuk ndryshoi.",
+      );
+    if (active?.key && active.detail && !Object.keys(model.detail).length)
+      throw Error("Nuk u verifikua thellësia e mjaftueshme për përditësimin. Modeli i ruajtur nuk ndryshoi.");
   }
   check(signal);
   const rev = uuid();
@@ -213,7 +231,7 @@ export async function buildAuto(p: BuildParams, signal: AbortSignal, report: Rep
         key: uuid(),
         rooms: model.levels.reduce((n, l) => n + l.rooms.length, 0),
         used: model.used,
-        detail: Object.keys(model.detail).length,
+        detail: Object.keys(model.detail).length - Object.keys(model.partners).length,
         separate: model.separate,
         ai: model.ai,
         stereo: model.stereo,

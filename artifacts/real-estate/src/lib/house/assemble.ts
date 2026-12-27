@@ -1,6 +1,18 @@
 import { type Plan, type Pin, wrap } from "../auraPlan";
 import { clamp, covers, validPolygon, type Level, type XY } from "./geometry";
-import { EYE, HEIGHT, Q, pair, rotate, similarity, throughDoor, turn, type Link, type View } from "./vision";
+import {
+  EYE,
+  HEIGHT,
+  Q,
+  correspondences,
+  pair,
+  rotate,
+  similarity,
+  throughDoor,
+  turn,
+  type Link,
+  type View,
+} from "./vision";
 
 type Capture = { id: number; x: number; z: number; offset: number; quality: number };
 type Group = { source: View; views: Capture[]; x: number; z: number; angle: number; index: number };
@@ -11,6 +23,8 @@ export type Model = {
   levels: Level[];
   pins: Plan["pins"];
   detail: Record<string, string>;
+  partners: Record<string, number>;
+  sections: Record<string, number>;
   ai: number;
   stereo: number;
   unavailable?: boolean;
@@ -37,55 +51,155 @@ const overlaps = (a: Bounds, b: Bounds) =>
   Math.min(a.bottom, b.bottom) - Math.max(a.top, b.top) > 0.001;
 const round = (x: number) => Math.round(x * 10000) / 10000;
 
+type MatchEdge = { a: View; b: View; dx: number; dz: number; yaw: number; weight: number };
 function group(views: View[], cfg: LayoutInput, tick: (i: number) => void) {
-  const groups: Group[] = [],
-    connections: Link[] = [];
-  const neighbours = new Map<number, Set<number>>();
-  for (const l of cfg.links) {
-    for (const [i, j] of [
-      [l.a, l.b],
-      [l.b, l.a],
-    ]) {
-      if (!neighbours.has(i)) neighbours.set(i, new Set());
-      neighbours.get(i)!.add(j);
-    }
-  }
+  // Connect overlapping sweeps even when two end cameras have almost
+  // nothing directly in common. Match in both directions, reject a weak
+  // agreement on only one feature cluster (e.g. two similar windows).
+  const connections: Link[] = [],
+    edges: MatchEdge[] = [];
+  const linked = new Set(cfg.links.flatMap(l => [l.a + "/" + l.b, l.b + "/" + l.a]));
+  const rank = new Map(views.map(v => [v, 0]));
   for (const [i, v] of views.entries()) {
     tick(i);
-    const candidates = groups
-      .map(g => ({
-        g,
-        error: similarity(g.source, v).error,
-        linked: g.views.some(t => neighbours.get(v.id)?.has(t.id)),
-      }))
-      .sort((a, b) => Number(b.linked) - Number(a.linked) || a.error - b.error);
-    let added = false;
-    for (const { g, linked, error } of candidates.slice(0, 5)) {
-      if (error > 36 && !linked) continue;
-      const m = pair(g.source, v);
-      if (m && covers(g.source.outline, m.dx, m.dz)) {
-        g.views.push({ id: v.id, x: m.dx, z: m.dz, offset: g.source.angle + m.yaw, quality: m.support });
-        added = true;
-        break;
+    const pool = views
+      .slice(0, i)
+      .map((t, k) => ({
+        t,
+        linked: linked.has(t.id + "/" + v.id),
+        error: similarity(t, v).error,
+        gap: i - k,
+      }));
+    pool.sort(
+      (a, b) =>
+        Number(b.linked) - Number(a.linked) || a.error + Math.min(6, a.gap) - b.error - Math.min(6, b.gap),
+    );
+    for (const { t, linked: hotspot, error, gap } of pool.slice(0, 7)) {
+      if (error > 39 && !hotspot && gap > 2) continue;
+      const matches = correspondences(t, v);
+      const m = pair(t, v, matches);
+      if (!m) {
+        if (!hotspot && error < 35) {
+          const link = throughDoor(t, v, matches);
+          if (link) connections.push(link);
+        }
+        continue;
       }
-      if (!linked && error < 31) {
-        const l = throughDoor(g.source, v);
-        if (l) connections.push(l);
+      if (!covers(t.outline, m.dx, m.dz)) continue;
+      const yaw = turn(t.angle + m.yaw - v.angle);
+      const [x, z] = rotate([-m.dx, -m.dz], -yaw);
+      if (!covers(v.outline, x, z)) continue;
+      const weight = (Math.min(145, m.support) * Math.min(1, m.span / 9)) / (1 + m.error * 18);
+      edges.push(
+        { a: t, b: v, dx: m.dx, dz: m.dz, yaw, weight },
+        { a: v, b: t, dx: x, dz: z, yaw: -yaw, weight },
+      );
+      for (const q of [t, v]) rank.set(q, rank.get(q)! + weight);
+    }
+  }
+  edges.sort((a, b) => b.weight - a.weight);
+  const free = new Set(views),
+    groups: Group[] = [];
+  // Central, well supported images supply the reference coordinates.
+  const score = (a: View) => Math.log(1 + rank.get(a)!) + 0.5 * Math.min(2, ...a.sides) + a.sense;
+  const priority = views.slice().sort((a, b) => score(b) - score(a) || a.id - b.id);
+  for (const source of priority) {
+    if (!free.delete(source)) continue;
+    const pos = new Map<View, Capture>();
+    pos.set(source, { id: source.id, x: 0, z: 0, offset: source.angle, quality: 0 });
+    function project(e: MatchEdge) {
+      const p = pos.get(e.a)!;
+      const theta = p.offset - e.a.angle;
+      const [x, z] = rotate([e.dx, e.dz], theta);
+      return {
+        id: e.b.id,
+        x: p.x + x,
+        z: p.z + z,
+        offset: turn(theta + e.yaw + e.b.angle),
+        quality: e.weight,
+      };
+    }
+    for (;;) {
+      const edge = edges.find(e => {
+        if (!free.has(e.b) || !pos.has(e.a)) return false;
+        const r = project(e);
+        if (!covers(source.outline, r.x, r.z)) return false;
+        // Close a loop only when independent paths agree on the camera.
+        for (const alt of edges) {
+          if (alt === e || alt.b !== e.b || !pos.has(alt.a) || alt.weight < e.weight * 0.6) continue;
+          const c = project(alt);
+          if (Math.hypot(c.x - r.x, c.z - r.z) > 0.55 || Math.abs(turn(c.offset - r.offset)) > 0.14)
+            return false;
+        }
+        return true;
+      });
+      if (!edge) break;
+      pos.set(edge.b, project(edge));
+      free.delete(edge.b);
+    }
+    const local = edges.filter(e => pos.has(e.a) && pos.has(e.b));
+    for (let round = 0; round < 6; round++) {
+      for (const [v, p] of pos) {
+        if (v === source) continue;
+        let x = 0,
+          z = 0,
+          a = 0,
+          w = 0;
+        for (const e of local) {
+          if (e.b !== v) continue;
+          const q = project(e);
+          const error = Math.hypot(p.x - q.x, p.z - q.z) + 3 * Math.abs(turn(p.offset - q.offset));
+          const weight = e.weight / (1 + (error / 0.16) ** 2);
+          x += weight * q.x;
+          z += weight * q.z;
+          a += weight * turn(q.offset - p.offset);
+          w += weight;
+        }
+        if (w > 0 && covers(source.outline, x / w, z / w)) {
+          p.x = x / w;
+          p.z = z / w;
+          p.offset = turn(p.offset + a / w);
+        }
       }
     }
-    if (!added)
-      groups.push({
-        source: v,
-        index: groups.length,
-        views: [{ id: v.id, x: 0, z: 0, offset: v.angle, quality: 0 }],
-        x: 0,
-        z: 0,
-        angle: 0,
+    // Fit common structural planes. A single view through a window cannot
+    // drag an otherwise consistent wall far beyond the rest of the room.
+    let ref = source;
+    if (pos.size > 1 && source.outline.length === 4) {
+      const observations = Array.from(pos, ([view, c]) => {
+        const k = Math.round(turn(c.offset - view.angle) / Q);
+        return view.sides.map((_, i) => view.sides[(i - k + 8) % 4] + [-c.z, c.x, c.z, -c.x][i]);
       });
+      const sides = source.sides.map((d, i) => {
+        const arr = observations
+          .map(row => row[i])
+          .filter(v => v > 0)
+          .sort((a, b) => a - b);
+        const mid = arr.length === 2 ? d : arr[arr.length >> 1];
+        const agree = arr.filter(x => Math.abs(x - mid) < Math.max(0.28, 0.13 * mid));
+        return agree.reduce((s, x) => s + x, 0) / agree.length;
+      });
+      const [a, b, c, d] = sides;
+      const outline: XY[] = [
+        [b, -a],
+        [b, c],
+        [-d, c],
+        [-d, -a],
+      ];
+      if (Array.from(pos.values()).every(p => covers(outline, p.x, p.z))) ref = { ...source, sides, outline };
+    }
+    groups.push({
+      source: ref,
+      views: [...pos.values()],
+      index: Math.min(...Array.from(pos.keys(), x => views.indexOf(x))),
+      x: 0,
+      z: 0,
+      angle: 0,
+    });
   }
+  groups.sort((a, b) => a.index - b.index);
   return { groups, connections };
 }
-
 function connect(groups: Group[], cfg: LayoutInput, estimated: Link[]) {
   const table = new Map<number, { g: Group; c: Capture }>();
   for (const g of groups) for (const c of g.views) table.set(c.id, { g, c });
@@ -99,7 +213,9 @@ function connect(groups: Group[], cfg: LayoutInput, estimated: Link[]) {
     const rev = back?.yaw ?? (l.target ?? l.yaw) + Math.PI;
     const axis = a.c.offset + l.yaw,
       reverse = b.c.offset + rev;
-    const priority = weight + (back ? 3 : l.target != null ? 1 : 0);
+    // Prefer the near doorway over a line of sight through several rooms.
+    const close = l.pitch != null && l.pitch < 0 && l.pitch >= -Math.PI / 2 ? Math.sin(-l.pitch) : 0;
+    const priority = weight + (back ? 3 : l.target != null ? 1 : 0) + close;
     edges.push(
       { a: a.g, b: b.g, from: a.c, to: b.c, axis, reverse, weight: priority },
       { a: b.g, b: a.g, from: b.c, to: a.c, axis: reverse, reverse: axis, weight: priority },
@@ -135,8 +251,8 @@ function connect(groups: Group[], cfg: LayoutInput, estimated: Link[]) {
 }
 
 // Attach the two inferred shells along the observed door bearing. The
-// shells stay axis aligned and never intersect. Disconnected components
-// remain visibly separated instead of inventing doors or a hallway.
+// shells stay axis aligned and never intersect. Independent components have separate
+// views. Packing is only for the internal normalised plan coordinates.
 function join(e: Edge, placed: Group[]) {
   const a = e.a,
     b = e.b,
@@ -173,7 +289,7 @@ function join(e: Edge, placed: Group[]) {
   const aim = bounds(walls(b));
   return !placed.some(g => overlaps(bounds(walls(g)), aim));
 }
-function arrange(groups: Group[], edges: Edge[]) {
+function arrange(groups: Group[], edges: Edge[], sections: Model["sections"]) {
   const free = new Set(groups),
     islands: { parts: Group[]; box: Bounds }[] = [];
   for (const start of groups) {
@@ -186,6 +302,7 @@ function arrange(groups: Group[], edges: Edge[]) {
       parts.push(e.b);
       free.delete(e.b);
     }
+    for (const g of parts) sections[g.source.id] = islands.length;
     islands.push({ parts, box: bounds(parts.flatMap(walls)) });
   }
   const span = Math.max(
@@ -212,7 +329,18 @@ function arrange(groups: Group[], edges: Edge[]) {
 }
 
 export function assemble(views: View[], cfg: LayoutInput, tick: (i: number) => void) {
-  const model: Model = { v: 1, pins: {}, levels: [], separate: 0, detail: {}, used: 0, ai: 0, stereo: 0 };
+  const model: Model = {
+    v: 1,
+    pins: {},
+    levels: [],
+    separate: 0,
+    detail: {},
+    partners: {},
+    sections: {},
+    used: 0,
+    ai: 0,
+    stereo: 0,
+  };
   const pairs: [number, number][] = [];
   let done = 0;
   for (const floor of cfg.floors) {
@@ -220,7 +348,7 @@ export function assemble(views: View[], cfg: LayoutInput, tick: (i: number) => v
     if (!here.length) continue;
     const { groups, connections } = group(here, cfg, i => tick(done + i));
     done += here.length;
-    model.separate += arrange(groups, connect(groups, cfg, connections));
+    model.separate += arrange(groups, connect(groups, cfg, connections), model.sections);
     const box = bounds(groups.flatMap(walls));
     const w = width(box) + 0.7,
       h = height(box) + 0.7;

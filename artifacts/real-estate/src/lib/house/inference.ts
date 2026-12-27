@@ -146,8 +146,120 @@ function fit(all: Point[]) {
     : null;
 }
 
-export async function neural(engine: Engine, frame: Frame, shape: Space, progress: (n: number) => void) {
+// Use a stable panorama coordinate system so changing links never changes
+// the monocular prediction. Keep compact patches, not the input images.
+const resolution = 160;
+export type Patches = { data: Uint8Array; scales: number[] };
+export function compress(maps: Float32Array[], n: number): Patches {
+  const data = new Uint8Array(4 * resolution * resolution),
+    scales: number[] = [];
+  for (let f = 0; f < 4; f++) {
+    const raw = maps[f];
+    let peak = 0;
+    for (const v of raw) if (v > peak) peak = v;
+    if (!(peak > 0 && Number.isFinite(peak))) throw Error("Thellësi e pavlefshme");
+    scales.push(peak / 255);
+    for (let y = 0; y < resolution; y++)
+      for (let x = 0; x < resolution; x++) {
+        const u = ((x + 0.5) * n) / resolution - 0.5,
+          v = ((y + 0.5) * n) / resolution - 0.5,
+          ix = Math.floor(u),
+          iy = Math.floor(v),
+          p = iy * n + ix,
+          s = u - ix,
+          t = v - iy;
+        const z =
+          (1 - t) * ((1 - s) * raw[p] + s * raw[p + 1]) + t * ((1 - s) * raw[p + n] + s * raw[p + n + 1]);
+        data[(f * resolution + y) * resolution + x] = clamp(Math.round(z / scales[f]), 0, 255);
+      }
+  }
+  return { data, scales };
+}
+export async function predict(engine: Engine, frame: Frame, progress: (n: number) => void) {
   const infer = await (session ??= open(engine));
+  const maps: Float32Array[] = [];
+  for (let s = 0; s < 4; s++) {
+    progress(s + 1);
+    maps.push(await infer(face(frame, (s * TAU) / 4, engine.size), engine.size));
+  }
+  return compress(maps, engine.size);
+}
+const expand = (p: Patches, side: number) =>
+  Float32Array.from(
+    p.data.subarray(side * resolution * resolution, (side + 1) * resolution * resolution),
+    x => x * p.scales[side],
+  );
+
+// Locate the break in slope between wall and ceiling or floor in disparity
+// space. This is invariant to the unknown scale and bias of relative depth.
+// Reject flat curves and poorly observed contacts, e.g. a near wall.
+export function profile(prediction: Patches) {
+  const n = resolution;
+  const output = new Float32Array(256);
+  for (let side = 0; side < 4; side++) {
+    const map = expand(prediction, side);
+    for (let k = -32; k < 32; k++) {
+      const a = ((k + 0.5) * TAU) / 256,
+        c = Math.cos(a),
+        s = Math.sin(a),
+        col = (128 + side * 64 + k) % 256;
+      const estimates: number[] = [];
+      for (const sign of [1, -1]) {
+        const data: number[] = [];
+        for (let i = 0; i <= 36; i++) {
+          const slope = sign * (i + 1) * 0.037;
+          const z = ct * c + st * slope;
+          const x = (0.5 + (0.5 * s) / (fov * z)) * n - 0.5,
+            y = (0.5 - (0.5 * (ct * slope - st * c)) / (fov * z)) * n - 0.5;
+          if (x < 2 || x > n - 3 || y < 1 || y >= n - 2) break;
+          const ix = Math.floor(x),
+            iy = Math.floor(y),
+            r = y - iy;
+          let total = 0;
+          for (let q = -1; q <= 1; q++)
+            total += ((1 - r) * map[iy * n + ix + q] + r * map[(iy + 1) * n + ix + q]) / 3;
+          data.push(total * z);
+        }
+        const l = data.length;
+        if (l < 14) continue;
+        const last = data[l - 1],
+          first = data[0],
+          span = last - first;
+        if (span < 0.18 * last) continue;
+        let best = 0.04,
+          cut = -1;
+        for (let i = 3; i < l - 4; i++) {
+          const lo = data.slice(0, i),
+            start = lo.reduce((x, y) => x + y, 0) / lo.length;
+          if (last - start < 0.17 * last) continue;
+          let error = 0;
+          for (let j = 0; j < l; j++) {
+            const v = start + (last - start) * Math.max(0, (j - i) / (l - 1 - i));
+            error += Math.min(0.12, ((data[j] - v) / (last - start)) ** 2);
+          }
+          if (error / l < best) {
+            best = error / l;
+            cut = i;
+          }
+        }
+        if (cut > 3) estimates.push((sign > 0 ? 1.25 : 1.5) / (0.037 * (cut + 1)));
+      }
+      if (estimates.length) output[col] = estimates[0];
+    }
+  }
+  const smooth = output.slice();
+  for (let i = 0; i < 256; i++) {
+    const ns: number[] = [];
+    for (let j = -4; j <= 4; j++) {
+      const v = output[(i + j + 256) % 256];
+      if (v) ns.push(v);
+    }
+    ns.sort((a, b) => a - b);
+    smooth[i] = ns.length >= 4 ? ns[ns.length >> 1] : 0;
+  }
+  return smooth;
+}
+export function neural(prediction: Patches, shape: Space) {
   const d = roomDepth(shape, 256),
     w = d.width,
     h = d.height,
@@ -155,11 +267,10 @@ export async function neural(engine: Engine, frame: Frame, shape: Space, progres
   const weights = new Float32Array(N),
     sum = new Float32Array(N),
     sq = new Float32Array(N);
-  const size = engine.size;
+  const size = resolution;
   for (let side = 0; side < 4; side++) {
-    progress(side + 1);
-    const a = (side * TAU) / 4 - shape.camera.offset;
-    const raw = await infer(face(frame, a, size), size);
+    const a = (side * TAU) / 4;
+    const raw = expand(prediction, side);
     const pts = samples(shape, d, raw, size, a),
       line = fit(pts);
     if (!line) continue;
@@ -173,17 +284,72 @@ export async function neural(engine: Engine, frame: Frame, shape: Space, progres
       weights[i] += k;
     }
   }
+  // A global inverse-depth fit can lift an entire piece of floor, or
+  // peel a full-height wall off its support. Re-anchor the local inverse
+  // range on the upper wall and on floor rays well below the horizon.
+  const horizontal = new Float32Array(N),
+    wallInv = new Float32Array(w);
+  const pitch = Array.from({ length: h }, (_, y) => (0.5 - (y + 0.5) / h) * Math.PI);
+  const invFloor = pitch.map(p => -Math.tan(p) / shape.camera.y);
+  const quantile = (q: number[], p: number) =>
+    q.length ? q.sort((a, b) => a - b)[Math.floor((q.length - 1) * p)] : 0;
+  const origins = new Float32Array(w),
+    scales = new Float32Array(w).fill(1);
+  for (let x = 0; x < w; x++) {
+    const base = 1 / (d.meters[(h / 2) * w + x] * Math.cos(pitch[h / 2]));
+    wallInv[x] = base;
+    const anchors: number[] = [],
+      floor: number[] = [];
+    for (let y = 0; y < h; y++) {
+      const i = y * w + x;
+      if (weights[i] < 0.045) continue;
+      const inv = sum[i] / weights[i] / Math.cos(pitch[y]);
+      horizontal[i] = inv;
+      if (pitch[y] > 0.035 && Math.tan(pitch[y]) / base < shape.height - shape.camera.y - 0.06)
+        anchors.push(inv);
+    }
+    const origin = quantile(anchors, 0.32) || base;
+    origins[x] = origin - base;
+    for (let y = Math.round(0.7 * h); y <= Math.round(0.795 * h); y++) {
+      const inv = horizontal[y * w + x];
+      if (inv && invFloor[y] > base + 0.2 && inv > origin + 0.12)
+        floor.push((invFloor[y] - base) / (inv - origin));
+    }
+    if (floor.length >= 3) scales[x] = clamp(quantile(floor, 0.56), 0.6, 1.8);
+  }
   const near = new Float32Array(N);
-  for (let i = 0; i < N; i++) {
-    const q = weights[i],
-      v = sum[i] / q;
-    if (q < 0.045 || sq[i] / q - v * v > v * v * 0.05) continue;
-    const r = 1 / v,
-      wall = d.meters[i],
-      margin = wall - r;
-    const y = shape.camera.y + r * Math.sin((0.5 - (Math.floor(i / w) + 0.5) / h) * Math.PI);
-    if (y < 0.105 || y > shape.height - 0.37 || r < 0.4 || margin < Math.max(0.155, 0.092 * wall)) continue;
-    near[i] = r;
+  for (let x = 0; x < w; x++) {
+    const local = Array.from({ length: 7 }, (_, i) => (x + w + i - 3) % w);
+    const shift =
+      0.45 * origins[x] +
+      0.55 *
+        quantile(
+          local.map(j => origins[j]),
+          0.5,
+        );
+    const scale = quantile(
+      local.map(j => scales[j]),
+      0.52,
+    );
+    for (let y = 0; y < h; y++) {
+      const i = y * w + x,
+        inv = horizontal[i],
+        q = weights[i],
+        v = sum[i] / q;
+      if (!inv || sq[i] / q - v * v > v * v * 0.045) continue;
+      const base = wallInv[x];
+      const localInv = base + (inv - base - shift) * scale;
+      if (localInv <= Math.max(base, invFloor[y])) continue;
+      const r = 1 / (localInv * Math.cos(pitch[y])),
+        wall = d.meters[i],
+        margin = wall - r;
+      const elev = shape.camera.y + r * Math.sin(pitch[y]);
+      if (elev < 0.135 || elev > shape.height - 0.45 || r < 0.35 || margin < Math.max(0.17, 0.09 * wall))
+        continue;
+      // No artificial folds caused by sub-pixel uncertainty near the horizon.
+      if (elev > shape.camera.y - 0.06 && localInv - base < 0.16) continue;
+      near[i] = r;
+    }
   }
   // Edge-aware median: retain discontinuities while removing isolated
   // disparity spikes and weak depth ripples close to a planar wall.

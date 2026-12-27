@@ -1,3 +1,4 @@
+import { directions, resolveWalls } from "./structure";
 import { clamp, TAU, type XY } from "./geometry";
 
 // Bearings are clockwise from plan up. The absolute scale of a single
@@ -30,7 +31,7 @@ const zero = (): Wall => ({ score: 0, d: 0, top: 0, bottom: 0 });
 // An upright wall projects its ceiling and floor edges to two atan curves.
 // Score entire arcs in the panorama, not single high-contrast pixels on
 // furniture. Both hemispheres vote, with extra weight for paired boundaries.
-export function scan(frame: Frame): View | null {
+export function scan(frame: Frame, ranges?: Float32Array): View | null {
   const { width: w, pixels: p } = frame,
     h = w / 2,
     m = h / 2,
@@ -128,12 +129,46 @@ export function scan(frame: Frame): View | null {
       best = val;
     }
   }
-  for (let i = 0; i < 30; i++) orient(((i - 15) * Q) / 30);
-  const t0 = angle,
-    hint = walls;
-  for (let i = -6; i <= 6; i++) orient(t0 + (i * Q) / 270, hint);
-  const sides = walls.map(t => t.d),
-    sense = walls.reduce((s, t) => s + t.score, 0) / 4;
+  const direction = directions(lum, w);
+  if (direction.confidence > 0.24) orient(direction.phi);
+  else {
+    for (let i = 0; i < 30; i++) orient(((i - 15) * Q) / 30);
+    const t0 = angle,
+      hint = walls;
+    for (let i = -6; i <= 6; i++) orient(t0 + (i * Q) / 270, hint);
+  }
+  const count = 256;
+  const aligned = new Float32Array(count),
+    plane: number[] = [];
+  for (let i = 0; i < count; i++) {
+    const bearing = angle + (i * TAU) / count;
+    const pixel = (Math.floor(w / 2 + bearing * k) + w * 2) % w;
+    if (ranges) aligned[i] = ranges[Math.floor(((pixel + 0.5) * ranges.length) / w)];
+    let max = 0,
+      dist = 0;
+    for (let j = 14; j <= 178; j++) {
+      const d = 1.25 / Math.tan(j / 160);
+      const [u, v] = sample(pixel, 1 / d);
+      const score = u + 0.32 * v + 0.6 * Math.min(u, v);
+      if (score > max && score > 0.4) {
+        dist = d;
+        max = score;
+      }
+    }
+    plane.push(dist);
+  }
+  const sides =
+    direction.confidence > 0.24
+      ? resolveWalls(
+          direction,
+          plane,
+          walls.map(t => t.d),
+          (i, d) => arc(angle + i * Q, d, 0.73, 37).score,
+          aligned,
+        )
+      : walls.map(t => t.d);
+  walls = sides.map((d, i) => arc(angle + i * Q, d, 0.7, 41));
+  const sense = walls.reduce((s, t) => s + t.score, 0) / 4;
   if (
     walls.filter(t => t.score > 0.12).length < 3 ||
     sides.some(d => d < 0.38 || d > 14.5) ||
@@ -291,7 +326,7 @@ export function similarity(a: View, b: View) {
   return { error: best / 288, delta: (-rotation * TAU) / 96 };
 }
 type Match = { a: Feature; b: Feature };
-function mutual(a: View, b: View) {
+export function correspondences(a: View, b: View) {
   const aa = a.features,
     bb = b.features;
   const nn = new Int32Array(bb.length).fill(-1),
@@ -351,9 +386,9 @@ function range(v: View, f: Feature) {
 // Estimate the relative pose of two level sweeps. Test quarter-turn hypotheses
 // against the actual feature bearings, then refine the baseline and heading.
 // A matching colour histogram or similarly sized room alone never fuses views.
-export function pair(a: View, b: View): Registration | null {
+export function pair(a: View, b: View, pairs = correspondences(a, b)): Registration | null {
   if (a.hash === b.hash) return { dx: 0, dz: 0, yaw: 0, support: 1000, error: 0, span: 12 };
-  const pairs = mutual(a, b);
+
   if (pairs.length < 9) return null;
   const rays = pairs.map(p => ({
     ray: range(a, p.a),
@@ -443,10 +478,8 @@ export function pair(a: View, b: View): Registration | null {
 // If a door gives the two cameras a common view but the room shells do
 // not coincide, vote for the translation bearing using level epipolar rays.
 // Prefer no connection over a made-up connection based on import order.
-export function throughDoor(a: View, b: View): Link | null {
-  const pairs = mutual(a, b).filter(
-    t => t.a.y * t.b.y > 0 && Math.min(Math.abs(t.a.y), Math.abs(t.b.y)) > 0.045,
-  );
+export function throughDoor(a: View, b: View, matches = correspondences(a, b)): Link | null {
+  const pairs = matches.filter(t => t.a.y * t.b.y > 0 && Math.min(Math.abs(t.a.y), Math.abs(t.b.y)) > 0.045);
   if (pairs.length < 14) return null;
   const candidates: { n: number; phi: number; theta: number }[] = [];
   for (let k = 0; k < 4; k++) {

@@ -2,6 +2,7 @@ import * as T from "three";
 import { getAuraDeviceProfile } from "../auraPerformance";
 import {
   area,
+  camera,
   clamp,
   covers,
   metric,
@@ -24,6 +25,7 @@ type Input = {
   levels: Level[];
   active: number;
   detail?: Record<string, string>;
+  partners?: Record<string, number>;
   photos: boolean;
   test?: { id: number; data: Depth };
   onNavigate: (id: number) => void;
@@ -151,6 +153,14 @@ function background(room: Space, photo: HTMLCanvasElement, depth: Depth) {
       fallback[4 * kind + 3]++;
     }
   }
+  // Remove a one-texel halo of duplicated foreground colour where
+  // the projected photograph is sharper than the angular depth grid.
+  const measured = holes.slice();
+  for (let i = w; i < N - w; i++) {
+    const x = i % w;
+    for (const j of [x ? i - 1 : i + w - 1, x === w - 1 ? i - w + 1 : i + 1, i - w, i + w])
+      if (measured[j] && label[i] === label[j]) holes[i] = 1;
+  }
   const dirs = [1, -1, w, -w, w + 1, w - 1, 1 - w, -1 - w];
   for (let i = w; i < N - w; i++) {
     if (!holes[i]) continue;
@@ -188,6 +198,29 @@ function background(room: Space, photo: HTMLCanvasElement, depth: Depth) {
             : fallback[4 * surface + k] / Math.max(1, fallback[4 * surface + 3])),
       );
   }
+  // Diffuse directional seams only in areas the source cannot see.
+  // Floor and wall colours stay separate, even around the wrap seam.
+  const tmp = data.slice();
+  for (let pass = 0; pass < 6; pass++) {
+    for (let i = w; i < N - w; i++) {
+      if (!holes[i]) continue;
+      const x = i % w,
+        left = x ? i - 1 : i + w - 1,
+        right = x === w - 1 ? i - w + 1 : i + 1;
+      for (let k = 0; k < 3; k++) {
+        let sum = 2 * data[4 * i + k],
+          weight = 2;
+        for (const j of [left, right, i - w, i + w]) {
+          if (label[j] !== label[i] || !holes[j]) continue;
+          sum += data[4 * j + k];
+          weight++;
+        }
+        tmp[4 * i + k] = Math.round(sum / weight);
+      }
+    }
+    data.set(tmp);
+  }
+  for (let i = 0; i < N; i++) data[4 * i + 3] = measured[i] ? 255 : holes[i] ? 172 : 0;
   const tex = new T.DataTexture(data, w, h, T.RGBAFormat);
   tex.colorSpace = T.SRGBColorSpace;
   tex.minFilter = tex.magFilter = T.LinearFilter;
@@ -203,6 +236,11 @@ function surfaceMaterial(c: Camera, map: T.Texture, range: T.Texture, height: nu
       pano: { value: map },
       fill: { value: map },
       radial: { value: range },
+      altMap: { value: map },
+      altRange: { value: range },
+      altEye: { value: new T.Vector3() },
+      altHeading: { value: 0 },
+      useAlt: { value: false },
       isShell: { value: !both },
       height: { value: height },
       eye: { value: new T.Vector3(c.x, c.y, c.z) },
@@ -210,7 +248,9 @@ function surfaceMaterial(c: Camera, map: T.Texture, range: T.Texture, height: nu
     },
     vertexShader: `varying vec3 pos;
     void main(){ pos=position;gl_Position=projectionMatrix*modelViewMatrix*vec4(position,1.); }`,
-    fragmentShader: `uniform sampler2D pano; uniform sampler2D fill; uniform sampler2D radial; uniform bool isShell; uniform float heading; uniform float height; uniform vec3 eye; varying vec3 pos;
+    fragmentShader: `uniform sampler2D altMap; uniform sampler2D altRange;
+    uniform vec3 altEye; uniform float altHeading; uniform bool useAlt;
+    uniform sampler2D pano; uniform sampler2D fill; uniform sampler2D radial; uniform bool isShell; uniform float heading; uniform float height; uniform vec3 eye; varying vec3 pos;
     void main(){
      vec3 d=pos-eye;
      float yaw=atan(d.x,-d.z)-heading;
@@ -223,8 +263,26 @@ function surfaceMaterial(c: Camera, map: T.Texture, range: T.Texture, height: nu
       vec2 packDepth=texture2D(radial,uv).rg;
       float depth=dot(packDepth,vec2(65280.,255.))*.001;
       float mask=step(.02,depth)*smoothstep(.055+.018*depth,.14+.022*depth,length(d)-depth);
-      vec3 base=texture2D(fill,uv).rgb;
-      c=mix(c,base,mask);
+      vec4 base=texture2D(fill,uv);
+      mask=max(mask,smoothstep(.42,.93,base.a)*step(.02,depth));
+      c=mix(c,base.rgb,mask);
+      // Use the registered second photograph only where its own range
+      // image confirms visibility. Prefer a single source at hard edges.
+      if(useAlt){
+       vec3 a=pos-altEye;
+       vec2 v=vec2(fract(.5+(atan(a.x,-a.z)-altHeading)/6.28318530718),
+                   .5-atan(a.y,length(a.xz))/3.14159265359);
+       vec2 gx=dFdx(v),gy=dFdy(v);
+       gx.x-=floor(gx.x+.5);gy.x-=floor(gy.x+.5);
+       vec3 other=textureGrad(altMap,v,gx,gy).rgb;
+       float z=dot(texture2D(altRange,v).rg,vec2(65280.,255.))*.001;
+       float vis=step(.01,z)*(1.-smoothstep(.04+.016*z,.13+.025*z,length(a)-z));
+       vec3 normal=normalize(cross(dFdx(pos),dFdy(pos)));
+       float face=abs(dot(normal,normalize(a)));
+       float gain=face-abs(dot(normal,normalize(d)));
+       float agree=1.-smoothstep(.045,.24,length(c-other));
+       c=mix(c,other,vis*smoothstep(.15,.4,face)*max(mask,agree*smoothstep(.24,.47,gain)));
+      }
       c=mix(c,vec3(.68,.65,.60),smoothstep(height-.045,height-.018,pos.y));
      }
      float ao=.81+.19*smoothstep(0.,.16,pos.y);
@@ -232,6 +290,62 @@ function surfaceMaterial(c: Camera, map: T.Texture, range: T.Texture, height: nu
      #include <colorspace_fragment>
     }`,
   });
+}
+
+// Lower silhouette samples often stop a few centimetres above the floor.
+// Close short unsupported edges with the colour of the nearest *observed*
+// foreground sample. Never stretch the wallpaper to fill these sides.
+function edgesBelow(m: ReturnType<typeof reliefMesh>, camera: Camera) {
+  const v = m.vertices,
+    t = m.indices,
+    n = v.length / 3;
+  const edges = new Map<number, number>();
+  for (let i = 0; i < t.length; i += 3) {
+    for (let k = 0; k < 3; k++) {
+      const a = t[i + k],
+        b = t[i + ((k + 1) % 3)],
+        c = t[i + ((k + 2) % 3)];
+      if (!edges.delete(b * n + a)) edges.set(a * n + b, c);
+    }
+  }
+  const pos: number[] = [],
+    uv: number[] = [],
+    colors: number[] = [],
+    index: number[] = [];
+  for (const [key, c] of edges) {
+    const a = Math.floor(key / n),
+      b = key % n;
+    const y0 = v[3 * a + 1],
+      y1 = v[3 * b + 1];
+    if (Math.max(y0, y1) > 1.3 || Math.min(y0, y1) < 0.025 || Math.abs(y0 - y1) > 0.19) continue;
+    if (Math.hypot(v[3 * a] - v[3 * b], v[3 * a + 2] - v[3 * b + 2]) > 0.27) continue;
+    const start = pos.length / 3;
+    let first = 0;
+    for (const j of [a, b]) {
+      const x = v[3 * j],
+        y = v[3 * j + 1],
+        z = v[3 * j + 2];
+      const bottom = Math.max(0.012, y - Math.min(y, 0.155));
+      pos.push(x, y, z, x, bottom, z);
+      const dx = 0.6 * x + 0.4 * v[3 * c] - camera.x,
+        dz = 0.6 * z + 0.4 * v[3 * c + 2] - camera.z;
+      const dv = 0.6 * y + 0.4 * v[3 * c + 1] - camera.y;
+      let u = 0.5 + (Math.atan2(dx, -dz) - camera.offset) / (Math.PI * 2);
+      const f = 0.5 - Math.atan2(dv, Math.hypot(dx, dz)) / Math.PI;
+      if (j === a) first = u;
+      else u -= Math.round(u - first);
+      uv.push(u, f, u, f);
+      colors.push(0.76, 0.76, 0.76, 0.38, 0.38, 0.38);
+    }
+    index.push(start, start + 1, start + 2, start + 2, start + 1, start + 3);
+  }
+  if (!index.length) return;
+  const g = new T.BufferGeometry();
+  g.setAttribute("position", new T.Float32BufferAttribute(pos, 3));
+  g.setAttribute("color", new T.Float32BufferAttribute(colors, 3));
+  g.setAttribute("uv", new T.Float32BufferAttribute(uv, 2));
+  g.setIndex(index);
+  return g;
 }
 
 export function renderHouse(input: Input) {
@@ -521,19 +635,34 @@ export function renderHouse(input: Input) {
       // Spread a fixed texture budget across rooms, loading the active
       // scene first. The ordinary panorama path never allocates any of this.
       const max = low ? 10 : small ? 26 : 64;
+      const secondaries = new Set(
+        jobs
+          .filter(j => input.partners?.[j.scene.id] != null)
+          .sort(
+            (a, b) =>
+              Number(input.partners?.[b.scene.id] === active) -
+              Number(input.partners?.[a.scene.id] === active),
+          )
+          .slice(0, low ? 0 : Math.max(0, max - total)),
+      );
       const targetWidth = Math.min(
         low ? 512 : small ? 1024 : 1536,
-        Math.sqrt((2 * (low ? 1350000 : small ? 3200000 : 11000000)) / Math.min(max, Math.max(1, total))),
+        Math.sqrt(
+          (2 * (low ? 1350000 : small ? 3200000 : 11000000)) /
+            Math.min(max, Math.max(1, total + secondaries.size)),
+        ),
       );
       const resolution = Math.max(384, Math.floor(targetWidth / 64) * 64);
       const empty = keep(rangeTexture({ width: 2, height: 1, meters: new Float32Array(2) }, 2));
       const selected = jobs
         .sort(
           (a, b) =>
-            Number(b.scene.id === active) - Number(a.scene.id === active) ||
+            Number(b.scene.id === active || input.partners?.[b.scene.id] === active) -
+              Number(a.scene.id === active || input.partners?.[a.scene.id] === active) ||
             Number(!!b.depth) - Number(!!a.depth),
         )
         .slice(0, max);
+      const extras: Array<() => Promise<void>> = [];
       let ok = 0,
         depthSkipped = 0;
       for (const [n, j] of selected.entries()) {
@@ -580,7 +709,7 @@ export function renderHouse(input: Input) {
                       : total > 3
                         ? 256
                         : 512;
-              const m = reliefMesh(j.room, map, cols);
+              const m = reliefMesh(j.room, map, cols, !!packed);
               if (m.indices.length) {
                 const geo = keep(new T.BufferGeometry());
                 geo.setAttribute("position", new T.BufferAttribute(m.vertices, 3));
@@ -595,7 +724,85 @@ export function renderHouse(input: Input) {
                 mesh.userData.scene = j.scene.id;
                 j.group.add(mesh);
                 targets.push(mesh);
+                if (packed && !small && !low && total <= 12) {
+                  const border = edgesBelow(m, j.room.camera);
+                  if (border) {
+                    const side = new T.Mesh(
+                      keep(border),
+                      keep(new T.MeshBasicMaterial({ map: tex, side: T.DoubleSide, vertexColors: true })),
+                    );
+                    side.userData.scene = j.scene.id;
+                    j.group.add(side);
+                    targets.push(side);
+                  }
+                }
                 draw();
+                // Prioritise the first image of every room. A missing
+                // auxiliary picture cannot interrupt primary rendering.
+                const id = input.partners?.[j.scene.id];
+                if (id != null && secondaries.has(j))
+                  extras.push(async () => {
+                    const alt = scenes.find(s => s.id === id),
+                      payload = input.detail?.[id];
+                    const l = levels.find(t => t.floor === plan.pins[j.scene.id]?.floor);
+                    if (!l || !alt || !payload) return;
+                    const cam = camera(plan, l, alt);
+                    if (!cam) return;
+                    const range = unpack({ ...j.room, id, camera: cam }, payload);
+                    const photo = await panorama(alt, resolution, signal, total > 10);
+                    if (signal.aborted) return;
+                    const texture = keep(new T.CanvasTexture(photo));
+                    texture.colorSpace = T.SRGBColorSpace;
+                    texture.flipY = false;
+                    texture.wrapS = T.RepeatWrapping;
+                    texture.anisotropy = tex.anisotropy;
+                    mat.uniforms.altMap.value = texture;
+                    mat.uniforms.altRange.value = keep(rangeTexture(range, 256));
+                    mat.uniforms.altHeading.value = cam.offset;
+                    mat.uniforms.altEye.value.set(cam.x, cam.y, cam.z);
+                    mat.uniforms.useAlt.value = true;
+                    // A second mesh is useful only for surfaces *behind* visible
+                    // foreground. Exclude every ray whose primary observation
+                    // would otherwise see the sample in free space.
+                    const c = j.room.camera;
+                    const other = reliefMesh({ ...j.room, camera: cam }, range, cols, true);
+                    const v = other.vertices,
+                      visible = new Uint8Array(v.length / 3);
+                    for (let i = 0; i < v.length; i += 3) {
+                      const x = v[i] - c.x,
+                        y = v[i + 1] - c.y,
+                        z = v[i + 2] - c.z;
+                      const u = 0.5 + (Math.atan2(x, -z) - c.offset) / (2 * Math.PI);
+                      const row = 0.5 - Math.atan2(y, Math.hypot(x, z)) / Math.PI;
+                      const d =
+                        map.meters[
+                          Math.floor(row * map.height) * map.width +
+                            Math.floor((u - Math.floor(u)) * map.width)
+                        ];
+                      const delta = Math.hypot(x, y, z) - d;
+                      if (d > 0 && delta > Math.max(0.15, 0.09 * d)) visible[i / 3] = 1;
+                    }
+                    const triangles: number[] = [];
+                    for (let i = 0; i < other.indices.length; i += 3) {
+                      const a = other.indices[i],
+                        b = other.indices[i + 1],
+                        c = other.indices[i + 2];
+                      if (visible[a] + visible[b] + visible[c] >= 2) triangles.push(a, b, c);
+                    }
+                    if (triangles.length > 18) {
+                      const patch = keep(new T.BufferGeometry());
+                      patch.setAttribute("position", new T.BufferAttribute(v, 3));
+                      patch.setIndex(triangles);
+                      const detailMesh = new T.Mesh(
+                        patch,
+                        keep(surfaceMaterial(cam, texture, empty, j.room.height, true)),
+                      );
+                      detailMesh.userData.scene = j.scene.id;
+                      j.group.add(detailMesh);
+                      targets.push(detailMesh);
+                    }
+                    draw();
+                  });
               }
             } catch {
               depthSkipped++;
@@ -606,6 +813,14 @@ export function renderHouse(input: Input) {
         }
         if (signal.aborted) return;
         await new Promise(resolve => window.setTimeout(resolve, 25));
+      }
+      for (const refine of extras) {
+        if (signal.aborted) return;
+        try {
+          await refine();
+        } catch {
+          /* The primary image remains in use. */
+        }
       }
       if (!signal.aborted)
         report(

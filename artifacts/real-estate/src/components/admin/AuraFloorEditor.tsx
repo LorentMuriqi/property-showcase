@@ -42,7 +42,7 @@ type XY = { x: number; y: number };
 // Rebuilding a model must not itself trigger a second build.
 function autoStamp(scenes: MapScene[], plan: Plan) {
   const source = JSON.stringify([
-    3,
+    4,
     plan.floors.map(f => f.id),
     scenes.map(s => [
       s.id,
@@ -54,6 +54,7 @@ function autoStamp(scenes: MapScene[], plan: Plan) {
       (s.hotspots ?? []).map(h => [
         h.toSceneId ?? h.to_scene_id,
         h.yaw,
+        (h as { pitch?: number }).pitch,
         (h as { targetYaw?: number }).targetYaw,
       ]),
     ]),
@@ -343,8 +344,12 @@ export const AuraFloorEditor = memo(function AuraFloorEditor({
                   (auto.rooms === 1 ? "dhomë" : "dhoma") +
                   (auto.ai ? " · Thellësi AI në " + auto.ai + "/" + auto.rooms : "") +
                   (auto.stereo ? " · Stereo në " + auto.stereo + "/" + auto.rooms : "") +
-                  (auto.unavailable ? " · Modeli AI nuk u hap. U përdor rindërtimi gjeometrik." : "") +
-                  (auto.separate ? " · Hapësirat pa lidhje të verifikuar shfaqen veçmas." : "") +
+                  (auto.unavailable
+                    ? " · Nuk u hap modeli AI. Kontrollo skedarët e motorit 3D dhe lidhjen."
+                    : "") +
+                  (auto.separate
+                    ? " · Model i pjesshëm. Hapësirat pa lidhje të sigurt hapen veçmas. Shto pamje të përbashkëta te dyert për t’i lidhur."
+                    : "") +
                   (auto.used < scenes.length ? " · Disa pamje nuk kishin kufij të qartë." : ""));
   async function save() {
     if (task.current || saving || !draft || error || waiting || unchecked) return;
