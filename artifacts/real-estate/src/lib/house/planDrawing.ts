@@ -154,7 +154,7 @@ export function readDrawing(base: Plan, scenes: readonly MapScene[]): Part[] {
           plan,
           level,
           rooms: draw,
-          passages: openings(level, plan, scenes),
+          passages: openings(level, plan, scenes, sheet.passages),
           area: draw.reduce((s, r) => s + r.area, 0),
           width,
           height,

@@ -1,3 +1,6 @@
+import { footprints } from "./footprints";
+import type { Block } from "./atlas";
+const objects: Record<string, Block[]> = {};
 import { fuse, thumbnail, type Observation } from "./fusion";
 import { neural, predict, profile, type Patches, type Engine } from "./inference";
 import { scan, type Frame, type View } from "./vision";
@@ -207,7 +210,7 @@ async function work(job: Job) {
   if (!model) throw Error("Mungon modeli.");
   if (job.type === "done") {
     if (unavailable) model.unavailable = true;
-    return model;
+    return { model, objects };
   }
   if (job.type !== "depth") throw Error("Veprim i panjohur.");
   const { a, b } = job;
@@ -279,6 +282,8 @@ async function work(job: Job) {
         if (observation.count) peers.push({ camera: view, rgb, depth: observation.depth });
       }
       fuse(shape, depth, picture, peers);
+      const solids = footprints(shape, [{ camera: shape.camera, depth, rgb: picture }, ...peers]);
+      if (solids.length) objects[a] = solids;
     }
     post({ depthPart: 0.9 });
     const data = pack(shape, depth, ref);

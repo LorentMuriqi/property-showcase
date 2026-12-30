@@ -1,3 +1,5 @@
+import { registration, type Registration } from "./capture";
+import { bakeSurfaces } from "./surfaces";
 import type { MapScene, Plan, Auto3D } from "../auraPlan";
 import { packDrawing } from "./planDrawing";
 import type { Model, LayoutInput } from "./assemble";
@@ -36,9 +38,27 @@ function uuid() {
   ).join("");
 }
 
+function detailCount(model: Model) {
+  return model.levels.reduce(
+    (total, l) =>
+      total + l.rooms.filter(r => model.detail[r.scene] || model.atlases?.[r.scene]?.blocks.length).length,
+    0,
+  );
+}
+
 async function analyse(p: BuildParams, signal: AbortSignal, report: Report): Promise<Model> {
   const { plan, scenes } = p;
   const count = scenes.length;
+  report("Po kontrolloj skenat e tour.json…");
+  const guide = await registration(p, signal);
+  check(signal);
+  if (guide) {
+    report("U verifikuan pozicionet e kalibruara · " + count + "/" + count);
+    p.progress?.({ flat: 97, volume: 10 });
+    if (p.enable) await bakeSurfaces(p, guide, signal, report, true);
+    if (JSON.stringify(guide.model).length > 11900000) throw Error("Modeli tejkalon kufirin e ruajtjes.");
+    return guide.model;
+  }
   const cfg: LayoutInput = {
     roomSets: p.roomSets,
     floors: plan.floors.map(f => f.id),
@@ -87,7 +107,7 @@ async function analyse(p: BuildParams, signal: AbortSignal, report: Report): Pro
   const photo = (part: number) => {
     if (scanning) update((82 * (scanIndex + part)) / count, (63 * (scanIndex + part)) / count);
   };
-  const depthStep = (part: number) => update(97, 74 + (23 * (jobIndex + part)) / jobsTotal);
+  const depthStep = (part: number) => update(97, 74 + (5 * (jobIndex + part)) / jobsTotal);
   const worker = new Worker(new URL("./auto.worker.ts", import.meta.url), { type: "module" });
   function request<T>(body: unknown, transfer: Transferable[] = []): Promise<T> {
     check(signal);
@@ -227,7 +247,17 @@ async function analyse(p: BuildParams, signal: AbortSignal, report: Report): Pro
         }
         depthStep(1);
       }
-    const model = await request<Model>({ type: "done" });
+    const built = await request<Registration>({ type: "done" });
+    worker.terminate();
+    const { model } = built;
+    if (p.enable && Object.keys(built.objects).length) {
+      try {
+        await bakeSurfaces(p, built, signal, report, false);
+      } catch {
+        check(signal);
+        report("U përdor modeli i thellësisë pa teksturat shtesë.");
+      }
+    }
     for (const ids of p.roomSets) {
       if (ids.some(id => !model.pins[id]))
         throw Error("Nuk u vendosën të gjitha pikat e dhomës. Ruajtja u ndal.");
@@ -297,7 +327,7 @@ export async function buildAuto(p: BuildParams, signal: AbortSignal, report: Rep
       );
     if (needVolume) {
       model = layout;
-      if (!old?.r2 && old?.key && old.detail && !Object.keys(model.detail).length)
+      if (!old?.r2 && old?.key && old.detail && !detailCount(model))
         throw Error(
           "Nuk u verifikua thellësia e mjaftueshme për përditësimin. Modeli i ruajtur nuk ndryshoi.",
         );
@@ -321,9 +351,10 @@ export async function buildAuto(p: BuildParams, signal: AbortSignal, report: Rep
     ? {
         ...blank,
         key: uuid(),
+        ...(model.calibrated ? { calibrated: true } : {}),
         rooms: model.levels.reduce((n, l) => n + l.rooms.length, 0),
         used: model.used,
-        detail: Object.keys(model.detail).length - Object.keys(model.partners).length,
+        detail: detailCount(model),
         separate: model.separate,
         ai: model.ai,
         stereo: model.stereo,
@@ -343,6 +374,7 @@ export async function buildAuto(p: BuildParams, signal: AbortSignal, report: Rep
       enabled: true,
       stamp,
       data: packDrawing(layout),
+      ...(layout.passages?.length ? { passages: layout.passages } : {}),
       rooms: layout.levels.reduce((n, l) => n + l.rooms.length, 0),
       used: layout.used,
       parts: layout.separate,

@@ -2,8 +2,11 @@ import { type Space, type XY } from "./geometry";
 
 // Derived colour atlas and a small set of supported, level surfaces.
 // All dimensions come from the same floor coordinates as the plan.
-export type Solid = [number, number, number, number, number];
-export type Atlas = { v: 1; size: number; blocks: Solid[]; image: string; views: number };
+// V1 stored only a ground footprint and its height. V2 adds the underside,
+// edge radius, neutral colour for hidden surfaces and a photographed-face mask.
+export type Block = [number, number, number, number, number, number, number, number, number];
+export type Solid = [number, number, number, number, number] | Block;
+export type Atlas = { v: 1 | 2; size: number; blocks: Solid[]; image: string; views: number };
 export type Patch = {
   x: number;
   y: number;
@@ -18,6 +21,8 @@ export type Patch = {
   sw: number;
   sh: number;
   object: boolean;
+  block?: Block;
+  side?: number;
 };
 export function bounds({ walls }: Space) {
   const x = walls.map(p => p[0]),
@@ -41,18 +46,20 @@ export function chart(room: Space, blocks: Solid[], size: number) {
   ) {
     list.push({ x, y, z, ux, uz, w, h, horizontal, object, px: 0, py: 0, sw: 0, sh: 0 });
   }
-  function walls(points: XY[], h: number, object: boolean) {
+  function walls(points: XY[], h: number, object: boolean, base = 0) {
     for (const [i, [x, z]] of points.entries()) {
       const [u, v] = points[(i + 1) % points.length],
         len = Math.hypot(u - x, v - z);
       if (len < 1e-6) throw Error("Kontur i pavlefshëm.");
-      add(x, 0, z, (u - x) / len, (v - z) / len, len, h, false, object);
+      add(x, base, z, (u - x) / len, (v - z) / len, len, h, false, object);
     }
   }
   const { left, top, right, bottom } = bounds(room);
   add(left, 0, top, 1, 0, right - left, bottom - top, true, false);
   walls(room.walls, room.height, false);
-  for (const [x, z, r, b, h] of blocks) {
+  for (const item of blocks) {
+    const [x, z, r, b, h, base = 0] = item;
+    const first = list.length;
     add(x, h, z, 1, 0, r - x, b - z, true, true);
     walls(
       [
@@ -61,9 +68,15 @@ export function chart(room: Space, blocks: Solid[], size: number) {
         [r, b],
         [r, z],
       ],
-      h,
+      h - base,
       true,
+      base,
     );
+    if (item.length === 9)
+      for (let i = 0; i < 5; i++) {
+        list[first + i].block = item;
+        list[first + i].side = i;
+      }
   }
   const order = list.slice().sort((a, b) => b.h - a.h || b.w - a.w);
   const area = list.reduce((n, r) => n + r.w * r.h, 0);
@@ -92,4 +105,64 @@ export function chart(room: Space, blocks: Solid[], size: number) {
     if (valid) return list;
   }
   throw Error("Plani ka shumë sipërfaqe për këtë cilësi.");
+}
+
+export function validBlock(b: unknown, height: number): b is Block {
+  return (
+    Array.isArray(b) &&
+    b.length === 9 &&
+    b.every(Number.isFinite) &&
+    b.slice(0, 4).every(x => Math.abs(x) < 520) &&
+    b[2] - b[0] >= 0.002 &&
+    b[3] - b[1] >= 0.002 &&
+    b[5] >= 0 &&
+    b[4] <= height &&
+    b[4] - b[5] >= 0.002 &&
+    b[6] >= 0 &&
+    b[6] <= 1 &&
+    Number.isInteger(b[7]) &&
+    b[7] >= 0 &&
+    b[7] <= 0xffffff &&
+    Number.isInteger(b[8]) &&
+    b[8] >= 0 &&
+    b[8] <= 31
+  );
+}
+export function validSurface(a: unknown, height: number): a is Atlas {
+  const t = a as Atlas | null;
+  return (
+    !!t &&
+    t.v === 2 &&
+    [512, 768, 1024, 1280, 1536, 1792, 2048].includes(t.size) &&
+    Number.isSafeInteger(t.views) &&
+    t.views > 0 &&
+    t.views <= 1000 &&
+    Array.isArray(t.blocks) &&
+    t.blocks.length <= 72 &&
+    t.blocks.every(b => validBlock(b, height)) &&
+    typeof t.image === "string" &&
+    t.image.length < 2300001 &&
+    (t.image.startsWith("UklGR") || t.image.startsWith("/9j/")) &&
+    /^[A-Za-z0-9+/]+={0,2}$/.test(t.image)
+  );
+}
+
+// Project a cube onto the boundary of a rounded box. The worker uses the
+// identical mapping to sample colour, including the curved edge of each face.
+export function surfacePoint(p: Patch, u: number, v: number) {
+  let x = p.x + p.ux * u * p.w,
+    y = p.y + (p.horizontal ? 0 : v * p.h),
+    z = p.z + p.uz * u * p.w + (p.horizontal ? v * p.h : 0);
+  const b = p.block;
+  if (b?.[6]) {
+    const r = Math.min(b[6], (b[2] - b[0]) / 2, (b[3] - b[1]) / 2, (b[4] - b[5]) / 2);
+    const dx = x - Math.max(b[0] + r, Math.min(b[2] - r, x)),
+      dy = y - Math.max(b[5] + r, Math.min(b[4] - r, y)),
+      dz = z - Math.max(b[1] + r, Math.min(b[3] - r, z));
+    const s = r / Math.sqrt(dx * dx + dy * dy + dz * dz);
+    x += dx * (s - 1);
+    y += dy * (s - 1);
+    z += dz * (s - 1);
+  }
+  return { x, y, z };
 }

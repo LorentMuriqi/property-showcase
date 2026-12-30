@@ -19,6 +19,9 @@ type Group = { source: View; views: Capture[]; x: number; z: number; angle: numb
 type Edge = { a: Group; b: Group; from: Capture; to: Capture; axis: number; reverse: number; weight: number };
 export type LayoutInput = { roomSets?: number[][]; floors: string[]; pins: Plan["pins"]; links: Link[] };
 export type Model = {
+  calibrated?: boolean;
+  passages?: [number, number][];
+  atlases?: Record<string, import("./atlas").Atlas>;
   v: 1;
   levels: Level[];
   pins: Plan["pins"];

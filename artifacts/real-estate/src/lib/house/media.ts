@@ -3,7 +3,7 @@ import { resolveAuraPanorama } from "../auraTileAssets";
 import { clamp, type Depth } from "./geometry";
 
 // Stop oversized responses before retaining and decoding the entire object.
-async function asset(url: string, signal: AbortSignal, max: number, refresh = false) {
+export async function asset(url: string, signal: AbortSignal, max: number, refresh = false) {
   const ctl = new AbortController(),
     stop = () => ctl.abort();
   if (signal.aborted) stop();
@@ -178,7 +178,7 @@ export async function decodeDepth(blob: Blob): Promise<Depth> {
     height = 0,
     end = false;
   const blocks: ArrayBuffer[] = [];
-  for (let k = 8; k + 12 <= buf.length; ) {
+  for (let k = 8; k + 12 <= buf.length;) {
     const len = dv.getUint32(k),
       start = k + 8,
       next = start + len;

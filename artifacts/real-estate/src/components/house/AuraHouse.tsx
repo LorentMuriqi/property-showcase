@@ -1,3 +1,4 @@
+import { validSurface } from "@/lib/house/atlas";
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import {
   Box,
@@ -36,6 +37,7 @@ export default function AuraHouse(props: Props) {
 }
 
 type AutomaticData = {
+  passages?: unknown;
   atlases: Record<string, import("@/lib/house/atlas").Atlas>;
   detail: Record<string, string>;
   partners: Record<string, number>;
@@ -112,6 +114,7 @@ function Automatic(props: Props) {
             )
           )
             atlases[r.scene] = atlas;
+          if (validSurface(atlas, l.height)) atlases[r.scene] = atlas;
           const s = data.detail?.[r.scene];
           if (typeof s === "string" && s.length <= 180000) detail[r.scene] = s;
           const part = data.sections?.[r.scene];
@@ -126,7 +129,14 @@ function Automatic(props: Props) {
             partners[r.scene] = id;
           }
         }
-      setLoaded({ plan: { ...synthetic, house: h }, atlases, detail, partners, sections });
+      setLoaded({
+        passages: data.passages,
+        plan: { ...synthetic, house: h },
+        atlases,
+        detail,
+        partners,
+        sections,
+      });
     }
     void load()
       .catch(() => {
@@ -190,6 +200,7 @@ export function House({
   detail,
   partners,
   sections,
+  passages,
 }: Props & Partial<AutomaticData>) {
   // Disconnected sweeps do not have a common coordinate system. Keep them
   // navigable as sections of the floor. Do not change the saved 2D plan.
@@ -231,8 +242,8 @@ export function House({
   const [selected, select] = useState<number | null | undefined>();
   const photoCanvas = useRef<HTMLCanvasElement>(null);
   const inspecting = useRef(false);
-  // Previously baked atlases do not have a projection from one source camera.
-  const available = !!detail && photos && visible.some(l => l.rooms.some(r => !atlases?.[r.scene]));
+  // Only legacy atlases lack a registered photo inspector.
+  const available = !!detail && photos && visible.some(l => l.rooms.some(r => atlases?.[r.scene]?.v !== 1));
   const [short, setShort] = useState(false);
   const [status, report] = useState("");
   const [failed, setFailed] = useState(false);
@@ -269,6 +280,7 @@ export function House({
         active,
         detail,
         atlases,
+        passages,
         partners,
         photos: display.current.photos,
         test,
@@ -285,7 +297,7 @@ export function House({
     } catch {
       setFailed(true);
     }
-  }, [visible, active, plan, scenes, failed, options.length, test, detail, partners, atlases]);
+  }, [visible, active, plan, scenes, failed, options.length, test, detail, partners, atlases, passages]);
   useLayoutEffect(() => {
     api.current?.setPhotos(photos);
   }, [photos]);
@@ -295,7 +307,20 @@ export function House({
     select(undefined);
     if (examining && photoCanvas.current) model?.inspect({ canvas: photoCanvas.current, result: select });
     return () => model?.inspect();
-  }, [examining, visible, active, plan, scenes, failed, options.length, test, detail, partners, atlases]);
+  }, [
+    examining,
+    visible,
+    active,
+    plan,
+    scenes,
+    failed,
+    options.length,
+    test,
+    detail,
+    partners,
+    atlases,
+    passages,
+  ]);
   useLayoutEffect(() => {
     api.current?.cutaway(short);
   }, [short]);

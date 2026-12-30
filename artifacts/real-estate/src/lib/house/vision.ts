@@ -17,6 +17,8 @@ export type View = {
   angle: number;
   sense: number;
   sides: number[];
+  // Compressed evidence around floor / ceiling junctions, worker-only.
+  junction?: ReturnType<typeof directions>["at"];
   outline: XY[];
   features: Feature[];
   fingerprint: Uint8Array;
@@ -248,6 +250,7 @@ export function scan(frame: Frame, ranges?: Float32Array): View | null {
     hash,
     sense,
     angle: -angle,
+    junction: direction.confidence > 0.24 ? direction.at : undefined,
     sides,
     outline,
     features: features(lum, w),

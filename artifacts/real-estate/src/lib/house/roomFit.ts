@@ -247,7 +247,7 @@ export function sharedOutline(source: View, pos: Map<View, Capture>): View {
     const k = Math.round(turn(p.offset - view.angle) / Q);
     const axes = [-p.z, p.x, p.z, -p.x];
     const walls = view.sides.map((_, i) => view.sides[(i - k + 8) % 4] + axes[i]);
-    return { p, axes, walls };
+    return { p, axes, walls, view, k };
   });
   const sides = source.sides.map((base, i) => {
     const limit = Math.max(...planes.map(o => o.axes[i])) + 0.14;
@@ -257,6 +257,51 @@ export function sharedOutline(source: View, pos: Map<View, Capture>): View {
       return Math.max(limit + 0.1, Math.min(closest.walls[i], limit + Math.max(1.15, base * 0.48)));
     }
     const candidates = valid.map(o => o.walls[i]);
+    // A horizontal strip on a wall can dominate actual ceiling corners.
+    // Its inferred distance scales too quickly as the camera moves. Fit
+    // that scale across stations, then require independent floor evidence
+    // at the corrected boundary before changing the shared outline.
+    if (valid.length >= 3 && Math.max(...candidates) - Math.min(...candidates) > 1.35) {
+      const axis = valid.map(o => o.axes[i]);
+      const dist = valid.map((o, j) => o.walls[i] - axis[j]);
+      const mean = (v: number[]) => v.reduce((a, b) => a + b, 0) / v.length;
+      const x = mean(axis),
+        y = mean(dist);
+      const variance = mean(axis.map(a => (a - x) ** 2));
+      const slope = mean(axis.map((a, j) => (x - a) * (dist[j] - y))) / Math.max(0.001, variance);
+      const error = mean(axis.map((a, j) => (dist[j] - y + slope * (a - x)) ** 2));
+      if (
+        variance > 0.12 &&
+        slope > 1.65 &&
+        slope < 4 &&
+        error < 0.19 &&
+        error < 0.16 * slope * slope * variance
+      ) {
+        const predicted = x + y / slope;
+        let best = 0,
+          plane = 0;
+        for (let j = -15; j <= 15; j++) {
+          const at = predicted + j * 0.034;
+          if (at < limit + 0.18) continue;
+          let score = 0,
+            peak = 0,
+            support = 0;
+          for (const o of valid) {
+            const a = o.view.junction?.((i - o.k + 8) % 4, at - o.axes[i]);
+            if (!a) continue;
+            if (a.bottom >= 14) support++;
+            score += a.bottom / (55 + a.bottom);
+            peak = Math.max(peak, a.bottom);
+          }
+          score -= Math.abs(j) * 0.01;
+          if (peak >= 155 && support >= 2 && score > best) {
+            best = score;
+            plane = at;
+          }
+        }
+        if (best > 0.86) return plane;
+      }
+    }
     const center = candidates.length === 2 && base >= limit ? base : median(candidates);
     const near = candidates.filter(d => Math.abs(d - center) < Math.max(0.28, 0.13 * center));
     return Math.max(limit, near.length ? near.reduce((s, x) => s + x, 0) / near.length : center);

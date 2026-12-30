@@ -339,7 +339,10 @@ export const AuraFloorEditor = memo(function AuraFloorEditor({
             force: choice.force,
             progress: v => {
               if (task.current !== ctl || ctl.signal.aborted) return;
-              track(prev => ({ flat: Math.max(prev.flat, v.flat), volume: Math.max(prev.volume, v.volume) }));
+              track(prev => ({
+                flat: Math.max(prev.flat, v.flat),
+                volume: Math.max(prev.volume, v.volume),
+              }));
             },
           },
           ctl.signal,
@@ -438,6 +441,7 @@ export const AuraFloorEditor = memo(function AuraFloorEditor({
               scenes.length +
               " panorama · " +
               label(auto!.rooms) +
+              (auto!.calibrated ? " · Kalibrim nga tour.json" : "") +
               (auto!.ai ? " · Thellësi AI në " + auto!.ai + "/" + auto!.rooms : "") +
               (auto!.stereo ? " · Stereo në " + auto!.stereo + "/" + auto!.rooms : "") +
               partial(auto!.separate),

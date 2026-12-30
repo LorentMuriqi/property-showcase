@@ -1,6 +1,6 @@
 import { interior } from "./interior";
 import * as T from "three";
-import { chart, type Atlas, type Patch } from "./atlas";
+import { chart, surfacePoint, type Atlas, type Patch } from "./atlas";
 import { getAuraDeviceProfile } from "../auraPerformance";
 import {
   area,
@@ -22,6 +22,7 @@ import { openings, type Opening } from "./openings";
 import { loadDepth, panorama } from "./media";
 
 type Input = {
+  passages?: unknown;
   atlases?: Record<string, Atlas>;
   container: HTMLDivElement;
   plan: Plan;
@@ -396,7 +397,10 @@ function surfaceMaterial(
 
 async function readAtlas(asset: Atlas, budget: number) {
   const el = new Image();
-  el.src = "data:image/webp;base64," + asset.image;
+  el.src =
+    (asset.v === 2 && asset.image.startsWith("/9j/")
+      ? "data:image/jpeg;base64,"
+      : "data:image/webp;base64,") + asset.image;
   await el.decode();
   if (el.naturalWidth !== asset.size || el.naturalHeight !== asset.size)
     throw Error("Përmasat e teksturës nuk përputhen.");
@@ -438,21 +442,42 @@ function bindAtlas(job: Job, asset: Atlas) {
     index: number[] = [];
   for (const r of planes.slice(1 + job.room.walls.length)) {
     const j = pos.length / 3;
-    for (const [u, v] of [
-      [0, 0],
-      [1, 0],
-      [1, 1],
-      [0, 1],
-    ]) {
-      pos.push(
-        r.x + r.ux * u * r.w,
-        r.y + (r.horizontal ? 0 : v * r.h),
-        r.z + r.uz * u * r.w + (r.horizontal ? v * r.h : 0),
-      );
-      coords.push(...uv(r, u, v));
+    // Subdivide the fillet only, with identical seam vertices on adjacent
+    // patches. Flat panels keep their two triangles.
+    const b = r.block;
+    // A wall-mounted panel is only visible from the room side when
+    // viewing through a culled wall. Its reverse must not float in mid-air.
+    if (
+      b &&
+      b[5] > 0.35 &&
+      b[2] - b[0] < 0.12 &&
+      b[3] - b[1] > 0.45 &&
+      b[4] - b[5] > 0.32 &&
+      (b[8] === 8 || b[8] === 2) &&
+      1 << r.side! !== b[8]
+    )
+      continue;
+    const radius = b ? Math.min(b[6], (b[2] - b[0]) / 2, (b[3] - b[1]) / 2, (b[4] - b[5]) / 2) : 0;
+    function axis(len: number) {
+      if (!radius) return [0, 1];
+      const d = radius / len;
+      return [0, d / 2, d, 1 - d, 1 - d / 2, 1].filter((n, i, a) => !i || n - a[i - 1] > 0.000001);
     }
-    if (r.horizontal) index.push(j, j + 2, j + 1, j, j + 3, j + 2);
-    else index.push(j, j + 1, j + 2, j, j + 2, j + 3);
+    const us = axis(r.w),
+      vs = axis(r.h);
+    for (const v of vs)
+      for (const u of us) {
+        const pt = surfacePoint(r, u, v);
+        pos.push(pt.x, pt.y, pt.z);
+        coords.push(...uv(r, u, v));
+      }
+    for (let y = 0; y < vs.length - 1; y++)
+      for (let x = 0; x < us.length - 1; x++) {
+        const a = j + y * us.length + x,
+          d = a + us.length;
+        if (r.horizontal) index.push(a, d + 1, a + 1, a, d, d + 1);
+        else index.push(a, a + 1, d + 1, a, d + 1, d);
+      }
   }
   const g = triangles(pos, index);
   g.setAttribute("uv", new T.Float32BufferAttribute(coords, 2));
@@ -530,7 +555,7 @@ export function renderHouse(input: Input) {
       });
     let levelY = 0;
     for (const l of levels) {
-      const doors = input.detail ? openings(l, plan, scenes) : [];
+      const doors = input.detail ? openings(l, plan, scenes, input.passages) : [];
       const group = new T.Group();
       group.position.y = levelY;
       scene.add(group);
@@ -579,7 +604,10 @@ export function renderHouse(input: Input) {
       size = box.getSize(new T.Vector3());
     const radius = Math.max(1, size.length() / 2);
     const target = center.clone();
-    let angle = -0.56,
+    const initialAngle = levels.some(l => l.rooms.some(r => input.atlases?.[r.scene]?.v === 2))
+      ? -2.12
+      : -0.56;
+    let angle = initialAngle,
       elev = 0.82,
       zoom = 1,
       width = 0,
@@ -664,7 +692,7 @@ export function renderHouse(input: Input) {
     }
     function reset(top = false) {
       target.copy(center);
-      angle = top ? 0 : -0.56;
+      angle = top ? 0 : initialAngle;
       elev = top ? half - 0.0001 : 0.82;
       zoom = 1;
       draw();
@@ -715,7 +743,12 @@ export function renderHouse(input: Input) {
     // and WebGL context. Nothing extra runs on the frame loop while orbiting.
     type Inspector = { canvas: HTMLCanvasElement; result: (id: number | null) => void };
     let inspector: Inspector | undefined;
+    let inspectSeq = 0;
+    let inspectLoad: AbortController | undefined, lastPhoto: { id: number; tex: T.Texture } | undefined;
+    signal.addEventListener("abort", () => inspectLoad?.abort(), { once: true });
     const inspect = (options?: Inspector) => {
+      inspectSeq++;
+      inspectLoad?.abort();
       inspector = options;
     };
     function createLens() {
@@ -748,10 +781,16 @@ export function renderHouse(input: Input) {
       return quad;
     }
     let lens: ReturnType<typeof createLens> | undefined;
-    function snapshot(id: number, point: T.Vector3, destination: HTMLCanvasElement) {
+    function snapshot(
+      id: number,
+      point: T.Vector3,
+      destination: HTMLCanvasElement,
+      registered?: { camera: Camera; tex: T.Texture },
+    ) {
       const job = jobs.find(j => j.scene.id === id);
-      if (!job?.source || !photos || signal.aborted) return false;
-      const c = job.room.camera,
+      const tex = registered?.tex ?? job?.source;
+      if (!job || !tex || !photos || signal.aborted) return false;
+      const c = registered?.camera ?? job.room.camera,
         local = job.group.worldToLocal(point.clone());
       const dx = local.x - c.x,
         dz = local.z - c.z;
@@ -762,7 +801,7 @@ export function renderHouse(input: Input) {
       if (!out || unit < 1) return false;
       const quad = lens ?? (lens = createLens()),
         uniforms = quad.material.uniforms;
-      uniforms.pano.value = job.source;
+      uniforms.pano.value = tex;
       const right = uniforms.right.value.set(Math.cos(yaw), 0, Math.sin(yaw));
       const forward = uniforms.forward.value.set(
         Math.sin(yaw) * Math.cos(pitch),
@@ -808,7 +847,75 @@ export function renderHouse(input: Input) {
       const hit = cast.intersectObjects(targets, false).find(h => h.object.visible);
       if (!hit) return;
       const id = hit.object.userData.scene as number;
+      if (inspector && photos && input.atlases?.[id]?.v === 2) {
+        const target = inspector,
+          seq = ++inspectSeq;
+        const job = jobs.find(j => j.scene.id === id);
+        if (!job) return;
+        // Rank cameras only on explicit taps. Prefer a front-facing view
+        // whose line of sight reaches the object before any other surface.
+        const level = levels.find(l => l.floor === plan.pins[id]?.floor);
+        if (!level) return;
+        const candidates: { scene: MapScene; c: Camera; rank: number; eye: T.Vector3; distance: number }[] =
+          [];
+        for (const scene of scenes) {
+          const c = camera(plan, level, scene);
+          if (!c || !covers(job.room.walls, c.x, c.z)) continue;
+          const eye = job.group.localToWorld(new T.Vector3(c.x, c.y, c.z));
+          const vec = eye.clone().sub(hit.point);
+          const distance = vec.length();
+          const facing = hit.face?.normal.dot(vec.normalize()) ?? 1;
+          if (facing > 0.015)
+            candidates.push({ scene, c, rank: (0.35 + facing) / (0.5 + distance), eye, distance });
+        }
+        const surfaces = targets.filter(m => m.visible && m.userData.scene === id);
+        const choice =
+          candidates
+            .sort((a, b) => b.rank - a.rank)
+            .slice(0, 6)
+            .find(({ eye, distance }) => {
+              const line = new T.Raycaster(
+                eye,
+                hit.point.clone().sub(eye).normalize(),
+                0.01,
+                distance - 0.06,
+              );
+              return !line.intersectObjects(surfaces, false).length;
+            }) ?? candidates[0];
+        const viewScene = choice?.scene ?? job.scene;
+        inspectLoad?.abort();
+        const ctrl = (inspectLoad = new AbortController());
+        void (async () => {
+          if (lastPhoto?.id !== viewScene.id) {
+            const img = await panorama(viewScene, low ? 768 : 1536, ctrl.signal);
+            if (signal.aborted || seq !== inspectSeq) return;
+            if (lastPhoto) {
+              lastPhoto.tex.dispose();
+              owned.delete(lastPhoto.tex);
+            }
+            const tex = keep(new T.CanvasTexture(img));
+            tex.colorSpace = T.SRGBColorSpace;
+            tex.flipY = false;
+            tex.wrapS = T.RepeatWrapping;
+            lastPhoto = { id: viewScene.id, tex };
+          }
+          if (photos && seq === inspectSeq)
+            target.result(
+              snapshot(id, hit.point, target.canvas, {
+                camera: choice?.c ?? job.room.camera,
+                tex: lastPhoto.tex,
+              })
+                ? viewScene.id
+                : null,
+            );
+        })().catch(() => {
+          if (!signal.aborted && seq === inspectSeq) target.result(null);
+        });
+        return;
+      }
       if (inspector && photos) {
+        inspectLoad?.abort();
+        inspectSeq++;
         let found = false;
         try {
           found = snapshot(id, hit.point, inspector.canvas);
@@ -889,7 +996,11 @@ export function renderHouse(input: Input) {
         try {
           const atlas = input.atlases?.[j.scene.id];
           if (atlas) {
-            const image = await readAtlas(atlas, Math.max(320, Math.floor(resolution / Math.SQRT2)));
+            const cap =
+              atlas.v === 2
+                ? Math.floor(Math.sqrt((low ? 1350000 : small ? 3200000 : 11000000) / Math.min(max, total)))
+                : Math.floor(resolution / Math.SQRT2);
+            const image = await readAtlas(atlas, Math.max(320, cap));
             if (signal.aborted) return;
             const g = bindAtlas(j, atlas);
             const texture = keep(new T.Texture(image));

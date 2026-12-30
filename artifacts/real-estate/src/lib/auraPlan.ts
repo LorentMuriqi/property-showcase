@@ -3,6 +3,7 @@
 export type Floor = { id: string; name: string; image: string };
 export type Pin = { floor: string; x: number; y: number; offset: number | null };
 export type Sheet = {
+  passages?: [number, number][];
   v: 1;
   enabled: boolean;
   stamp: string;
@@ -12,6 +13,7 @@ export type Sheet = {
   parts: number;
 };
 export type Auto3D = {
+  calibrated?: boolean;
   r2?: { originals: number; tiled: number };
   roomSets?: number[][];
   approximate?: number;

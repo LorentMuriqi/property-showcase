@@ -4,7 +4,21 @@ import type { MapScene, Plan } from "../auraPlan";
 // All values use room-local metres. A hotspot across a floor, a gap between
 // unregistered sections, or an unlinked shared edge cannot create a doorway.
 export type Opening = { a: number; b: number; start: XY; end: XY };
-export function openings(level: Level, plan: Plan, scenes: readonly MapScene[]): Opening[] {
+export function openings(
+  level: Level,
+  plan: Plan,
+  scenes: readonly MapScene[],
+  passages?: unknown,
+): Opening[] {
+  // Catalog evidence only informs the cut in a shared wall. It cannot
+  // add navigation targets, change camera orientation or alter the scenes.
+  const extra = new Map<number, { toSceneId: number }[]>();
+  if (Array.isArray(passages) && passages.length <= 256)
+    for (const p of passages) {
+      if (!Array.isArray(p) || p.length !== 2 || !p.every(Number.isSafeInteger)) continue;
+      if (!extra.has(p[0])) extra.set(p[0], []);
+      extra.get(p[0])!.push({ toSceneId: p[1] });
+    }
   const rooms = new Map<number, number>(),
     points = new Map<number, XY>();
   const outlines = new Map(level.rooms.map(r => [r.scene, r.polygon.map(p => metric(p, level))]));
@@ -23,7 +37,10 @@ export function openings(level: Level, plan: Plan, scenes: readonly MapScene[]):
     const a = rooms.get(s.id),
       from = points.get(s.id);
     if (a == null || !from) continue;
-    for (const link of s.hotspots ?? []) {
+    const links: readonly { toSceneId?: number; to_scene_id?: number | null }[] = extra.has(s.id)
+      ? [...extra.get(s.id)!, ...(s.hotspots ?? [])]
+      : (s.hotspots ?? []);
+    for (const link of links) {
       const id = Number(link.toSceneId ?? link.to_scene_id),
         b = rooms.get(id),
         to = points.get(id);
