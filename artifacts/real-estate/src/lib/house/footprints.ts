@@ -1,3 +1,4 @@
+import { refine } from "./refine";
 import { backproject, covers, roomDepth, type Space } from "./geometry";
 import { bounds, type Block } from "./atlas";
 import type { Observation } from "./fusion";
@@ -129,7 +130,7 @@ export function footprints(room: Space, shots: Observation[]): Block[] {
   // Keep the original depth result if only an isolated fragment was detected.
   const occupied = blocks.reduce((n, a) => n + (a[2] - a[0]) * (a[3] - a[1]), 0);
   return occupied >= 0.48 && occupied < 0.6 * w * h * cell * cell
-    ? blocks.flatMap(b => separated(b, shots))
+    ? refine(room, shots, blocks, b => separated(b, shots))
     : [];
 }
 

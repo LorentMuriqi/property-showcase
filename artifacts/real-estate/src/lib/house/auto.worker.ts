@@ -283,7 +283,19 @@ async function work(job: Job) {
       }
       fuse(shape, depth, picture, peers);
       const solids = footprints(shape, [{ camera: shape.camera, depth, rgb: picture }, ...peers]);
-      if (solids.length) objects[a] = solids;
+      // Even cameras outside the local fusion radius mark free floor.
+      const pins = Object.entries(model.pins).flatMap(([id, pin]) =>
+        pin.floor === level.floor && covers(room.polygon, pin.x, pin.y) && !model!.approximate?.includes(+id)
+          ? [camera(plan, level, scene(+id))]
+          : [],
+      );
+      const clear = solids.filter(b =>
+        pins.every(
+          c =>
+            !c || Math.hypot(Math.max(b[0] - c.x, 0, c.x - b[2]), Math.max(b[1] - c.z, 0, c.z - b[3])) > 0.21,
+        ),
+      );
+      if (clear.length) objects[a] = clear;
     }
     post({ depthPart: 0.9 });
     const data = pack(shape, depth, ref);

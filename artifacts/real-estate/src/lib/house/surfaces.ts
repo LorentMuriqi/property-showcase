@@ -130,7 +130,7 @@ export async function bakeSurfaces(
                 : shots.length > 2
                   ? 2048
                   : 1536;
-      await send({ type: "begin", room: shape, blocks, size });
+      await send({ type: "begin", room: shape, blocks, size, automatic: !guided });
       for (const s of shots) {
         check(signal);
         report("Teksturat 3D · panorama " + (processed + 1) + "/" + total);

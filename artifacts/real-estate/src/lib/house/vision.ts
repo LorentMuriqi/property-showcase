@@ -1,3 +1,4 @@
+import { probe } from "./portals";
 import { directions, resolveWalls } from "./structure";
 import { clamp, TAU, type XY } from "./geometry";
 
@@ -18,6 +19,7 @@ export type View = {
   sense: number;
   sides: number[];
   // Compressed evidence around floor / ceiling junctions, worker-only.
+  probes?: ReturnType<typeof probe>;
   junction?: ReturnType<typeof directions>["at"];
   outline: XY[];
   features: Feature[];
@@ -250,6 +252,7 @@ export function scan(frame: Frame, ranges?: Float32Array): View | null {
     hash,
     sense,
     angle: -angle,
+    probes: ranges ? probe(lum, w, angle, sides, ranges, EYE) : undefined,
     junction: direction.confidence > 0.24 ? direction.at : undefined,
     sides,
     outline,
@@ -329,11 +332,13 @@ export function similarity(a: View, b: View) {
   return { error: best / 288, delta: (-rotation * TAU) / 96 };
 }
 type Match = { a: Feature; b: Feature };
-export function correspondences(a: View, b: View) {
+export function correspondences(a: View, b: View, reverse?: Match[]) {
   const aa = a.features,
     bb = b.features;
   const nn = new Int32Array(bb.length).fill(-1),
-    ds = new Float64Array(bb.length).fill(Infinity);
+    ds = new Float64Array(bb.length).fill(Infinity),
+    second = new Float64Array(bb.length).fill(Infinity);
+  const forward = new Int32Array(aa.length).fill(-1);
   const top: number[] = [];
   for (let i = 0; i < aa.length; i++) {
     const p = aa[i].d;
@@ -345,24 +350,31 @@ export function correspondences(a: View, b: View) {
       let d = 0;
       for (let k = 0; k < p.length; k++) {
         d += (p[k] - q[k]) ** 2;
-        if ((k & 15) === 15 && d >= next && d >= ds[j]) break;
+        if ((k & 15) === 15 && d >= next && d >= second[j]) break;
       }
       if (d < ds[j]) {
+        second[j] = ds[j];
         ds[j] = d;
         nn[j] = i;
-      }
+      } else if (d < second[j]) second[j] = d;
       if (d < first) {
         next = first;
         first = d;
         idx = j;
       } else if (d < next) next = d;
     }
+    forward[i] = idx;
     top.push(first < next * 0.74 && first < 42000 ? idx : -1);
   }
   const pairs: Match[] = [];
   top.forEach((j, i) => {
     if (j !== -1 && nn[j] === i) pairs.push({ a: aa[i], b: bb[j] });
   });
+  if (reverse)
+    nn.forEach((i, j) => {
+      if (i >= 0 && forward[i] === j && ds[j] < second[j] * 0.74 && ds[j] < 42000)
+        reverse.push({ a: bb[j], b: aa[i] });
+    });
   return pairs;
 }
 

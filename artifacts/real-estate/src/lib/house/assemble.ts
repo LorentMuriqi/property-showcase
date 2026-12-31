@@ -1,3 +1,4 @@
+import { findPortal, consolidate, type Portal } from "./portals";
 import { type Plan, type Pin, wrap } from "../auraPlan";
 import { clamp, covers, overlaps as intersect, validPolygon, type Level, type XY } from "./geometry";
 import {
@@ -60,7 +61,8 @@ function group(views: View[], cfg: LayoutInput, tick: (i: number) => void) {
   // Connect overlapping sweeps even when two end cameras have almost
   // nothing directly in common. Match in both directions, reject a weak
   // agreement on only one feature cluster (e.g. two similar windows).
-  const connections: Link[] = [],
+  const portals: Portal[] = [],
+    connections: Link[] = [],
     edges: MatchEdge[] = [];
   const rooms = new Map<number, number[]>();
   for (const ids of cfg.roomSets ?? []) for (const id of ids) rooms.set(id, ids);
@@ -84,26 +86,38 @@ function group(views: View[], cfg: LayoutInput, tick: (i: number) => void) {
       .filter(entry => rooms.get(entry.t.id) === rooms.get(v.id))
       .slice(0, 7)) {
       if (error > 39 && !hotspot && gap > 2) continue;
-      const matches = correspondences(t, v);
-      const direct = pair(t, v, matches);
-      const m = direct ?? fitPair(t, v, matches, cfg.links);
-
-      if (!m) {
-        if (!hotspot && error < 35) {
-          const link = throughDoor(t, v, matches);
+      // A distinctive feature may have an ambiguous second-best neighbour
+      // in just one panorama. Score both directions from one distance table.
+      const reverse: ReturnType<typeof correspondences> = [];
+      const matches = correspondences(t, v, reverse);
+      const solve = (a: View, b: View, hits: typeof matches) => {
+        const direct = pair(a, b, hits);
+        const m = direct ?? fitPair(a, b, hits, cfg.links);
+        if (!m || (direct && !covers(a.outline, m.dx, m.dz))) return;
+        const yaw = turn(a.angle + m.yaw - b.angle);
+        const [x, z] = rotate([-m.dx, -m.dz], -yaw);
+        if (direct && !covers(b.outline, x, z)) return;
+        const weight = (Math.min(145, m.support) * Math.min(1, m.span / 9)) / (1 + m.error * 18);
+        return { a, b, dx: m.dx, dz: m.dz, x, z, yaw, weight };
+      };
+      const first = solve(t, v, matches),
+        second = solve(v, t, reverse);
+      const best =
+        first &&
+        (!second || first.weight > second.weight || (first.weight === second.weight && t.hash < v.hash))
+          ? first
+          : second;
+      if (!best) {
+        const portal = rooms.has(t.id) ? undefined : findPortal(t, v, matches, reverse, hotspot);
+        if (portal) portals.push(portal);
+        else if (!hotspot && error < 35) {
+          const link = throughDoor(t, v, matches) ?? throughDoor(v, t, reverse);
           if (link) connections.push(link);
         }
         continue;
       }
-      if (direct && !covers(t.outline, m.dx, m.dz)) continue;
-      const yaw = turn(t.angle + m.yaw - v.angle);
-      const [x, z] = rotate([-m.dx, -m.dz], -yaw);
-      if (direct && !covers(v.outline, x, z)) continue;
-      const weight = (Math.min(145, m.support) * Math.min(1, m.span / 9)) / (1 + m.error * 18);
-      edges.push(
-        { a: t, b: v, dx: m.dx, dz: m.dz, yaw, weight },
-        { a: v, b: t, dx: x, dz: z, yaw: -yaw, weight },
-      );
+      const { a, b, dx, dz, x, z, yaw, weight } = best;
+      edges.push({ a, b, dx, dz, yaw, weight }, { a: b, b: a, dx: x, dz: z, yaw: -yaw, weight });
       for (const q of [t, v]) rank.set(q, rank.get(q)! + weight);
     }
     tick(i);
@@ -193,19 +207,37 @@ function group(views: View[], cfg: LayoutInput, tick: (i: number) => void) {
     });
   }
   groups.sort((a, b) => a.index - b.index);
-  return { groups, connections };
+  // Do not connect two possible destinations through the same opening.
+  const owner = new Map(groups.flatMap(g => g.views.map(c => [c.id, g] as const)));
+  const valid = portals.filter(p => owner.get(p.a) !== owner.get(p.b));
+  const destination = (p: Portal, id: number) => owner.get(p.a === id ? p.b : p.a);
+  const bearing = (p: Portal, id: number) => (id === p.a ? p.yaw : id === p.b ? p.target + Math.PI : NaN);
+  const unique = valid.filter(
+    p =>
+      !valid.some(
+        q =>
+          p !== q &&
+          q.score > 0.7 * p.score &&
+          [p.a, p.b].some(
+            id =>
+              destination(p, id) !== destination(q, id) &&
+              Math.abs(turn(bearing(p, id) - bearing(q, id))) < 0.35,
+          ),
+      ),
+  );
+  return { groups, connections, portals: unique.sort((a, b) => b.score - a.score) };
 }
-function connect(groups: Group[], cfg: LayoutInput, estimated: Link[]) {
+function connect(groups: Group[], cfg: LayoutInput, estimated: Link[], portals: Portal[]) {
   const table = new Map<number, { g: Group; c: Capture }>();
   for (const g of groups) for (const c of g.views) table.set(c.id, { g, c });
   const links = new Map(cfg.links.map(l => [l.a + "/" + l.b, l]));
   const edges: Edge[] = [];
-  function add(l: Link, weight: number) {
+  function add(l: Link, weight: number, verified = false) {
     const a = table.get(l.a),
       b = table.get(l.b);
     if (!a || !b || a.g === b.g) return;
     const back = links.get(l.b + "/" + l.a);
-    const rev = back?.yaw ?? (l.target ?? l.yaw) + Math.PI;
+    const rev = verified ? l.target! + Math.PI : (back?.yaw ?? (l.target ?? l.yaw) + Math.PI);
     const axis = a.c.offset + l.yaw,
       reverse = b.c.offset + rev;
     // Prefer the near doorway over a line of sight through several rooms.
@@ -216,6 +248,7 @@ function connect(groups: Group[], cfg: LayoutInput, estimated: Link[]) {
       { a: b.g, b: a.g, from: b.c, to: a.c, axis: reverse, reverse: axis, weight: priority },
     );
   }
+  for (const l of portals) add(l, l.open ? 20 : 14, true);
   for (const l of cfg.links) add(l, 7);
   for (const l of estimated) add(l, 3);
   // Existing pin relationships may resolve a missing view link. Never move
@@ -424,9 +457,9 @@ export function assemble(views: View[], cfg: LayoutInput, tick: (i: number) => v
   for (const floor of cfg.floors) {
     const here = views.filter(v => v.floor === floor);
     if (!here.length) continue;
-    const { groups, connections } = group(here, cfg, i => tick(done + i));
+    const { groups, connections, portals } = group(here, cfg, i => tick(done + i));
     done += here.length;
-    model.separate += arrange(groups, connect(groups, cfg, connections), model.sections);
+    model.separate += arrange(groups, connect(groups, cfg, connections, portals), model.sections);
     const box = bounds(groups.flatMap(walls));
     const w = width(box) + 0.7,
       h = height(box) + 0.7;
@@ -456,7 +489,8 @@ export function assemble(views: View[], cfg: LayoutInput, tick: (i: number) => v
         .sort((a, b) => b.quality - a.quality)[0];
       if (pair) pairs.push([g.source.id, pair.id]);
     }
+    consolidate(level, model, portals, new Map(groups.map(g => [g.source.id, g.views.length])));
     if (level.rooms.length) model.levels.push(level);
   }
-  return { model, pairs };
+  return { model, pairs: pairs.filter(([id]) => model.sections[id] !== undefined) };
 }

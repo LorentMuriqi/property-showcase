@@ -4,10 +4,11 @@ import { chart, surfacePoint, type Block, type Patch } from "./atlas";
 import { wallDistance, TAU, type Camera, type Space } from "./geometry";
 
 type Input =
-  | { type: "begin"; room: Space; blocks: Block[]; size: number }
+  | { type: "begin"; room: Space; blocks: Block[]; size: number; automatic: boolean }
   | { type: "photo"; camera: Camera; width: number; pixels: Uint8ClampedArray }
   | { type: "finish" };
 let size = 0,
+  automatic = false,
   room: Space,
   planes: Patch[],
   blocks: Block[],
@@ -64,6 +65,7 @@ function project(c: Camera, width: number, source: Uint8ClampedArray) {
   const horizon = size >= 1280 ? 1024 : 640,
     half = horizon / 2;
   const { depth, owners } = visibility(c, horizon);
+  const occluded = (index: number, r: number) => owners[index] && depth[index] + 0.035 < r;
   for (const p of planes) {
     const obj = p.block,
       own = obj ? blocks.indexOf(obj) + 1 : 0;
@@ -74,8 +76,29 @@ function project(c: Camera, width: number, source: Uint8ClampedArray) {
     const facing = p.horizontal ? c.y - cy : -(c.x - cx) * p.uz + (c.z - cz) * p.ux;
     if (facing < 0.012) continue;
     const center = Math.hypot(cx - c.x, cz - c.z, cy - c.y);
-    const rank = facing / (0.28 + center * center);
-    const ratio = obj?.[8] ? 0.18 : p.horizontal ? 0.92 : 0.45;
+    // A planar textile must not switch photographs in the middle of a fold.
+    // When an upright component touches one end of the support, look along
+    // the surface from its free end. Reject views from behind that component.
+    let rank = facing / (0.28 + center * center);
+    if (automatic && obj && p.horizontal && obj[5] > 0 && Math.max(p.w, p.h) > 1) {
+      const back = blocks.find(
+        b =>
+          b !== obj &&
+          Math.abs(b[5] - obj[4]) < 0.035 &&
+          b[4] - obj[4] > 0.19 &&
+          b[0] >= obj[0] &&
+          b[2] <= obj[2] &&
+          b[1] >= obj[1] &&
+          b[3] <= obj[3],
+      );
+      if (back) {
+        const vx = cx - (back[0] + back[2]) / 2,
+          vz = cz - (back[1] + back[3]) / 2;
+        const align = (vx * (c.x - cx) + vz * (c.z - cz)) / (Math.hypot(vx, vz) * center + 1e-7);
+        rank *= 0.03 + Math.max(0, align) ** 2;
+      }
+    }
+    const ratio = obj?.[8] ? (automatic ? 0 : 0.18) : p.horizontal ? 0.92 : 0.45;
     for (let j = 0; j < p.sh; j++) {
       const v = (j + 0.5) / p.sh;
       for (let k = 0; k < p.sw; k++) {
@@ -108,6 +131,22 @@ function project(c: Camera, width: number, source: Uint8ClampedArray) {
           ((owners[d + 2] && depth[d + 2] + 0.05 < r) || (owners[d - 2] && depth[d - 2] + 0.05 < r))
         )
           continue;
+        // Dilate the occluder on the receiving plane only. Small pose
+        // residuals otherwise duplicate highlights on the wall or floor.
+        if (automatic && !obj && blocks.length) {
+          const margin = floor ? 0.11 : 0.08;
+          const step = Math.min(14, Math.max(2, Math.ceil((margin * horizon) / (TAU * (r + 0.08)))));
+          const column = d - (d % half);
+          const before = d - step * half,
+            after = d + step * half;
+          if (
+            occluded(before < 0 ? before + depth.length : before, r) ||
+            occluded(after >= depth.length ? after - depth.length : after, r) ||
+            occluded(Math.max(column, d - step), r) ||
+            occluded(Math.min(column + half - 1, d + step), r)
+          )
+            continue;
+        }
         const u = wrap(a - c.offset / TAU) * width - 0.5;
         // Keep the tripod and the panorama nadir away from the floor finish.
         const tv = floor ? Math.min(t, 0.937) : t;
@@ -263,6 +302,10 @@ function finishPatch(p: Patch) {
           Math.abs((colour & 255) - rgb[j + 2]),
         );
         mix *= Math.min(1, Math.max(0, (114 - err) / 55));
+        if (automatic && b[5] > 0) {
+          // Suppress false side colours around occlusion boundaries.
+          mix *= Math.min(1, Math.max(0, (82 - err) / 40));
+        }
       }
       for (let k = 0; k < 3; k++) {
         const base = (colour >> ((2 - k) * 8)) & 255;
@@ -276,6 +319,7 @@ self.onmessage = (event: MessageEvent<Input>) => {
     const data = event.data;
     if (data.type === "begin") {
       size = data.size;
+      automatic = data.automatic;
       blocks = data.blocks;
       room = data.room;
       planes = chart(room, blocks, size);
