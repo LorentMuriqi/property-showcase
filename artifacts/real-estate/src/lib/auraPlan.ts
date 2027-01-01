@@ -13,6 +13,15 @@ export type Sheet = {
   parts: number;
 };
 export type Auto3D = {
+  // Optional production receipt, tied to this model's key. Older tours
+  // remain readable and are only replaced by an explicit rebuild.
+  build?: {
+    v: 1;
+    at: number;
+    backend: "gpu" | "cpu" | "fallback" | "none";
+    meshRooms: number;
+    photoOnly?: boolean;
+  };
   calibrated?: boolean;
   r2?: { originals: number; tiled: number };
   roomSets?: number[][];

@@ -105,10 +105,41 @@ function visibility(c: Camera, w: number) {
   }
   return { depth, owners };
 }
+// The volume is coarser than the texture. A foreground object can therefore
+// also land on the surrounding wall. Find the top visible edge for each
+// bearing, expand it in metres, and reproject that margin in angular units.
+// Store distance too, so views from the other side can still see the wall.
+function envelope(depth: Float32Array, owners: Uint8Array, h: number, step: number) {
+  const w = 2 * h;
+  const edge = new Int32Array(w).fill(h);
+  const near = new Float32Array(w).fill(Infinity);
+  for (let a = 0; a < w; a++) {
+    const col = h * a;
+    for (let y = Math.floor(h * 0.43); y < h; y++) {
+      if (!owners[col + y]) continue;
+      const r = depth[col + y];
+      if (!Number.isFinite(r) || r <= 0.1) continue;
+      const pad = Math.min(h * 0.14, (Math.atan2(Math.min(0.23, step * 2.85), r) * h) / pi);
+      const side = Math.ceil(0.9 * pad);
+      for (let k = -side; k <= side; k++) {
+        const b = (a + w + k) % w;
+        const limit = Math.floor(y - pad * (1 - (0.29 * Math.abs(k)) / side));
+        if (limit < edge[b] || (edge[b] === limit && near[b] > r)) {
+          near[b] = r;
+          edge[b] = limit;
+        }
+      }
+      break;
+    }
+  }
+  return { edge, near };
+}
+
 function project(c: Camera, width: number, source: Uint8ClampedArray, range?: Float32Array) {
   const horizon = size >= 1280 ? 1024 : 640,
     half = horizon / 2;
   const { depth, owners } = visibility(c, horizon);
+  const layer = vol && range ? envelope(depth, owners, half, vol.dy) : undefined;
   if (skin && range) paint(skin, c, rgba, score, width, source, horizon, depth, range);
   const occluded = (index: number, r: number) => owners[index] && depth[index] + 0.035 < r;
   for (const p of planes) {
@@ -187,9 +218,37 @@ function project(c: Camera, width: number, source: Uint8ClampedArray, range?: Fl
           if (!y && gap > 0.17 + 0.085 * length) continue;
           if (wall && gap > 0.34 + 0.21 * length) continue;
           q /= 1 + Math.max(0, gap - 0.05) ** 2 * (floor ? 32 : 4);
+          if (layer && wall && y < c.y) {
+            const bearing = Math.floor(d / half);
+            if (d % half >= layer.edge[bearing] && layer.near[bearing] + 0.13 < r) continue;
+          }
           if (skin && floor) {
             if (front && depth[d] + 0.03 < r) continue;
-            if (gap > 0.11 + 0.06 * length) continue;
+            if (gap > 0.075 + 0.051 * length) continue;
+            // Check radial depth change against a level floor. A vertical
+            // surface close to the perimeter must not print on the ground.
+            const row0 = Math.floor((t * n) / 2);
+            if (ref && row0 > 5 && row0 + 5 < n / 2 && r > 0.48) {
+              const i0 = Math.floor(u * n) + row0 * n;
+              const hi = range[i0 - 5 * n],
+                lo = range[i0 + 4 * n];
+              const expect = (((9 * TAU) / n) * length * r) / c.y;
+              if (hi > 0 && lo > 0) {
+                const slope = (hi - lo) / expect;
+                if (slope < 0.38 || (slope < 0.64 && gap > 0.045)) continue;
+                q /= 1 + Math.min(5, (slope - 1) ** 2 * 3);
+              }
+            }
+            const margin = Math.min(12, Math.max(2, Math.ceil((0.095 * horizon) / TAU / (r + 0.12))));
+            const side = margin * half;
+            const row = d % half;
+            if (
+              occluded((d + side) % depth.length, r) ||
+              occluded((d + depth.length - side) % depth.length, r) ||
+              occluded(d - Math.min(margin, row), r) ||
+              occluded(d + Math.min(margin, half - row - 1), r)
+            )
+              continue;
           }
           if (floor && y > 0.05) {
             const step = 0.04;
@@ -225,6 +284,7 @@ function project(c: Camera, width: number, source: Uint8ClampedArray, range?: Fl
               continue;
           }
         }
+        if (detailed && !obj) q *= Math.sqrt(q);
         const u = wrap(a - c.offset / TAU) * width - 0.5;
         // Keep the tripod and the panorama nadir away from the floor finish.
         const tv = floor ? Math.min(t, 0.937) : t;
@@ -237,12 +297,12 @@ function project(c: Camera, width: number, source: Uint8ClampedArray, range?: Fl
           m = 4 * (sy * width + ((sx + 1) % width)),
           stride = width * 4;
         let blend = !obj;
-        if (wall && score[i] > 0) {
+        if ((wall || (floor && detailed)) && score[i] > 0) {
           const diff =
             Math.abs(source[n] - rgba[i * 4]) +
             Math.abs(source[n + 1] - rgba[i * 4 + 1]) +
             Math.abs(source[n + 2] - rgba[i * 4 + 2]);
-          if (diff > 125) {
+          if (diff > (floor ? 68 : 85)) {
             if (q <= score[i]) continue;
             blend = false;
           }
@@ -410,6 +470,7 @@ function finishPatch(p: Patch) {
   const adjacent = p.horizontal
     ? blocks.filter(o => o !== b && o[5] >= p.y - 0.036 && o[5] - p.y < 0.24)
     : [];
+  const ambient = vol && p.horizontal && !b ? contactShadow(vol) : undefined;
   // A one-pixel gutter would bleed at oblique angles and on mobile mipmaps.
   for (let y = -3; y < h + 3; y++)
     for (let x = -3; x < w + 3; x++) {
@@ -456,18 +517,14 @@ function finishPatch(p: Patch) {
           ? 1 - 0.055 * rim
           : 0.91 + 0.092 * p.ux - 0.038 * p.uz + (0.075 * v) / h - 0.035 * rim;
       }
-      if (vol && p.horizontal && !b) {
-        const X = Math.round(((u + 0.5) / w) * (vol.w - 1)),
-          Z = Math.round(((v + 0.5) / h) * (vol.h - 1));
-        let occ = 0;
-        for (let j = -3; j <= 3; j++)
-          for (let k = -3; k <= 3; k++) {
-            if (X + k < 0 || Z + j < 0 || X + k >= vol.w || Z + j >= vol.h) continue;
-            const t = (Z + j) * vol.w + X + k;
-            if (vol.field[t + vol.w * vol.h] > 0.03 || vol.field[t + vol.w * vol.h * 3] > 0.03)
-              occ = Math.max(occ, 0.34 / (1 + 0.53 * (j * j + k * k)));
-          }
-        fade *= 1 - occ;
+      if (ambient && vol) {
+        const a = ((u + 0.5) / w) * (vol.w - 1);
+        const b = ((v + 0.5) / h) * (vol.h - 1);
+        const t = Math.floor(a) + vol.w * Math.floor(b),
+          fx = a % 1,
+          fz = b % 1;
+        const row = (k: number) => ambient[k] * (1 - fx) + ambient[k + 1] * fx;
+        fade *= 1 - ((1 - fz) * row(t) + fz * row(t + vol.w));
       }
       if (grid && p.horizontal) {
         const s = (u + 0.5) / w,
@@ -507,6 +564,33 @@ function finishPatch(p: Patch) {
       rgba[i + 3] = 255;
     }
 }
+// Surfaces measured in front of a wall share its cutaway. This keeps
+// unobserved rear faces out of the open side of the dollhouse.
+function wallTiles(s: Skin, v: Volume) {
+  if (!v.returns?.length) return;
+  const pairs: [number, number][] = [];
+  for (const item of v.returns) {
+    const [x, z] = room.walls[item.wall],
+      [u, t] = room.walls[(item.wall + 1) % room.walls.length];
+    const l = Math.hypot(u - x, t - z),
+      tx = (u - x) / l,
+      tz = (t - z) / l;
+    for (const [i, tile] of s.tiles.entries()) {
+      const [a, , b] = s.mesh.xyz[s.mesh.faces[tile.faces[0]].idx[0]];
+      const offset = tx * (a - x) + tz * (b - z),
+        depth = tx * (b - z) - tz * (a - x);
+      if (
+        offset >= item.left - v.dy * 0.65 &&
+        offset <= item.right + v.dy * 0.65 &&
+        depth >= -0.01 &&
+        depth <= item.deep + v.dy * 0.65
+      )
+        pairs.push([i, item.wall]);
+    }
+  }
+  return pairs.length ? pairs : undefined;
+}
+
 self.onmessage = (event: MessageEvent<Input>) => {
   try {
     const data = event.data;
@@ -543,8 +627,11 @@ self.onmessage = (event: MessageEvent<Input>) => {
     } else if (data.type === "photo") project(data.camera, data.width, data.pixels, data.range);
     else {
       for (const p of planes) finishPatch(p);
-      if (skin) complete(skin, rgba, score, size);
-      (self as unknown as Worker).postMessage({ pixels: rgba, mesh: encoded }, [rgba.buffer]);
+      if (skin) complete(skin, rgba, score, size, vol);
+      (self as unknown as Worker).postMessage(
+        { pixels: rgba, mesh: encoded, wallTiles: skin && vol ? wallTiles(skin, vol) : undefined },
+        [rgba.buffer],
+      );
       skin = undefined;
       vol = undefined;
       return;
@@ -554,3 +641,63 @@ self.onmessage = (event: MessageEvent<Input>) => {
     self.postMessage({ error: e instanceof Error ? e.message : "Dështoi përpunimi i sipërfaqes." });
   }
 };
+
+// Project the occupied volume onto the floor at two spatial scales.
+// Bilinear interpolation avoids integer-grid stair steps in the shadow.
+function contactShadow(v: Volume) {
+  const { w, h, ny, dx, dy, dz, field } = v;
+  const area = w * h,
+    a = new Float32Array(area),
+    b = new Float32Array(area);
+  for (let i = 0; i < area; i++)
+    for (let j = 1; j < ny - 1; j++) {
+      if (field[i + area * j] <= 0) continue;
+      const height = (j - 0.5) * dy;
+      a[i] = 1 / (1 + height * 4.4);
+      b[i] = 1 / (1 + height * 1.4);
+      break;
+    }
+  // A wall attachment leaves the scene when viewed from outside.
+  // Keep the floor below it neutral in that view.
+  for (const item of v.returns ?? []) {
+    const [x, z] = room.walls[item.wall],
+      [u, t] = room.walls[(item.wall + 1) % room.walls.length];
+    const len = Math.hypot(u - x, t - z),
+      tx = (u - x) / len,
+      tz = (t - z) / len;
+    for (let i = 0; i < area; i++) {
+      const offsetX = v.x0 + (i % w) * dx - x,
+        offsetZ = v.z0 + Math.floor(i / w) * dz - z;
+      const q = offsetX * tx + offsetZ * tz,
+        r = offsetZ * tx - offsetX * tz;
+      if (r >= 0 && r < item.deep + dy && q >= item.left - dy && q <= item.right + dy) {
+        a[i] *= 0.21;
+        b[i] *= 0.36;
+      }
+    }
+  }
+  const blur = (src: Float32Array, sigma: number, axis: number, step: number) => {
+    const out = new Float32Array(area);
+    const radius = Math.ceil((2.6 * sigma) / step);
+    const kernel = Float32Array.from({ length: radius + 1 }, (_, i) =>
+      Math.exp(-0.5 * ((i * step) / sigma) ** 2),
+    );
+    for (let p = 0; p < area; p++) {
+      const i = axis === 1 ? p % w : Math.floor(p / w),
+        s = axis === 1 ? w : h;
+      let sum = 0,
+        n = 0;
+      for (let q = Math.max(-i, -radius); q <= Math.min(s - i - 1, radius); q++) {
+        const weight = kernel[Math.abs(q)];
+        sum += weight * src[p + q * axis];
+        n += weight;
+      }
+      out[p] = sum / n;
+    }
+    return out;
+  };
+  const near = blur(blur(a, 0.081, 1, dx), 0.081, w, dz),
+    far = blur(blur(b, 0.235, 1, dx), 0.235, w, dz);
+  for (let i = 0; i < area; i++) a[i] = 0.44 * near[i] + 0.35 * far[i];
+  return a;
+}

@@ -244,7 +244,13 @@ export const AuraFloorEditor = memo(function AuraFloorEditor({
   const [note, setNote] = useState("");
   const [preview3D, showModel] = useState(false);
   const [preview, showPreview] = useState(false);
-  type Choice = { roomSets?: number[][]; flat: boolean; volume: boolean; force?: boolean };
+  type Choice = {
+    roomSets?: number[][];
+    flat: boolean;
+    volume: boolean;
+    force?: boolean;
+    photoOnly?: boolean;
+  };
   const [intent, setIntent] = useState<Choice>();
   const [retry, setRetry] = useState<Choice>();
   const [progress, track] = useState({ flat: 0, volume: 0 });
@@ -255,6 +261,28 @@ export const AuraFloorEditor = memo(function AuraFloorEditor({
   const auto = stored?.auto3d,
     sheet = auto?.sheet;
   const volume = !!auto?.enabled;
+  const built = auto?.build;
+  const savedTime =
+    built?.v === 1 && Number.isSafeInteger(built.at) && built.at > 0 && built.at < 8640000000000000
+      ? new Date(built.at).toLocaleString("sq-AL", {
+          year: "numeric",
+          month: "2-digit",
+          day: "2-digit",
+          hour: "2-digit",
+          minute: "2-digit",
+          second: "2-digit",
+        })
+      : "";
+  const fromPhotos = built?.v === 1 && built.photoOnly === true;
+  const method = auto?.calibrated
+    ? "Kalibrim nga tour.json"
+    : built?.backend === "gpu"
+      ? "Krahasimi i fotove me GPU lokale"
+      : built?.backend === "cpu"
+        ? "Krahasimi i fotove me CPU"
+        : built?.backend === "fallback"
+          ? "Krahasimi kaloi nga GPU në CPU"
+          : "Nuk u përdor krahasimi me GPU";
   const oldHouse = (!auto || auto.legacyHouse) && stored?.house?.enabled === true;
   // On an existing automatic tour add a map only when it has no manual
   // drawing or pins. Retain a deliberate switch-off across subsequent imports.
@@ -337,6 +365,7 @@ export const AuraFloorEditor = memo(function AuraFloorEditor({
             enable: choice.volume,
             map: choice.flat,
             force: choice.force,
+            photoOnly: choice.photoOnly,
             progress: v => {
               if (task.current !== ctl || ctl.signal.aborted) return;
               track(prev => ({
@@ -361,7 +390,8 @@ export const AuraFloorEditor = memo(function AuraFloorEditor({
         resume.current = null;
         onSaved(next);
         if (!choice.flat) showPreview(false);
-        setNote("");
+        const changed = choice.volume && next.auto3d?.key && next.auto3d.key !== stored.auto3d?.key;
+        setNote(changed ? "Modeli i ri 3D u ruajt. Hape te “Shiko 3D”." : "");
       } catch (e) {
         if (task.current !== ctl) return;
         if (!ctl.signal.aborted || latest.current === stamp) {
@@ -441,7 +471,7 @@ export const AuraFloorEditor = memo(function AuraFloorEditor({
               scenes.length +
               " panorama · " +
               label(auto!.rooms) +
-              (auto!.calibrated ? " · Kalibrim nga tour.json" : "") +
+              (auto!.calibrated && !savedTime ? " · Kalibrim nga tour.json" : "") +
               (auto!.ai ? " · Thellësi AI në " + auto!.ai + "/" + auto!.rooms : "") +
               (auto!.stereo ? " · Stereo në " + auto!.stereo + "/" + auto!.rooms : "") +
               partial(auto!.separate),
@@ -590,6 +620,34 @@ export const AuraFloorEditor = memo(function AuraFloorEditor({
                             : "Po analizoj panoramat…"
                       : status}
                 </p>
+                {id === "volume" && live && ready && !building && (
+                  <div
+                    style={{
+                      fontSize: 12,
+                      lineHeight: 1.55,
+                      borderTop: "1px solid #af945438",
+                      paddingTop: 8,
+                      marginTop: 9,
+                    }}
+                  >
+                    {savedTime ? (
+                      <>
+                        <strong>Modeli u ruajt më {savedTime}</strong>
+                        <div>{method}</div>
+                        {Number.isSafeInteger(built?.meshRooms) &&
+                          !!built?.meshRooms &&
+                          built.meshRooms > 0 &&
+                          built.meshRooms <= auto!.rooms && (
+                            <div>
+                              Rrjetë 3D nga panoramat në {built.meshRooms}/{auto!.rooms} hapësira
+                            </div>
+                          )}
+                      </>
+                    ) : (
+                      <span>Po shfaqet modeli i ruajtur më parë. Zgjidh “Rindërto” për ta përditësuar.</span>
+                    )}
+                  </div>
+                )}
               </div>
             );
           })}
@@ -652,12 +710,44 @@ export const AuraFloorEditor = memo(function AuraFloorEditor({
               Aktivizo 2D + 3D
             </button>
           )}
+          {!pending && volume && !!scenes.length && (auto?.calibrated || fromPhotos) && (
+            <button
+              type="button"
+              className="ap-btn"
+              disabled={blocked}
+              title={
+                fromPhotos
+                  ? "Përdor kalibrimin nëse ndodhet ende në tour.json"
+                  : "Rindërto modelin pa kalibrimin e tour.json. Skedari në R2 ruhet."
+              }
+              onClick={() => {
+                const source = fromPhotos ? "kalibrimin e tour.json, nëse gjendet" : "vetëm fotografitë 360°";
+                const what = enabledFlat ? "modelin 3D dhe planin automatik 2D" : "modelin 3D";
+                if (
+                  window.confirm(
+                    "Të rindërtoj " +
+                      what +
+                      " duke përdorur " +
+                      source +
+                      "? Rezultati i ri do të zëvendësojë atë aktual pas ruajtjes. Skedarët në R2 mbeten të njëjtë.",
+                  )
+                )
+                  void run({ flat: enabledFlat, volume: true, force: true, photoOnly: !fromPhotos });
+              }}
+            >
+              {fromPhotos ? "Përdor kalibrimin e tour.json" : "Rindërto nga fotot"}
+            </button>
+          )}
           {!pending && !!scenes.length && (enabledFlat || volume) && (
             <button
               type="button"
               className="ap-btn"
               disabled={blocked}
-              title="Analizo fotot përsëri edhe kur linku është i njëjtë"
+              title={
+                auto?.calibrated
+                  ? "Rindërto me kalibrimin e tour.json"
+                  : "Analizo fotot përsëri edhe kur linku është i njëjtë"
+              }
               onClick={() => void run({ flat: enabledFlat, volume, force: true })}
             >
               <RefreshCw size={14} />

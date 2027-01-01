@@ -99,7 +99,7 @@ export function paint(
         Math.abs(source[n] - rgba[4 * i]) +
         Math.abs(source[n + 1] - rgba[4 * i + 1]) +
         Math.abs(source[n + 2] - rgba[4 * i + 2]);
-      if (diff > 100) {
+      if (diff > 69) {
         if (weight < base) continue;
         base = 0;
       }
@@ -116,7 +116,7 @@ export function paint(
 
 // Complete low-confidence and unseen sides along mesh edges. Propagation
 // cannot cross a gap between two objects or import an unrelated floor texel.
-export function complete(s: Skin, rgba: Uint8ClampedArray, score: Float32Array, size: number) {
+export function complete(s: Skin, rgba: Uint8ClampedArray, score: Float32Array, size: number, vol?: Volume) {
   const {
     mesh,
     samples: { id, owner, pos, normal },
@@ -170,7 +170,7 @@ export function complete(s: Skin, rgba: Uint8ClampedArray, score: Float32Array, 
   }
   // A broad, low-frequency consensus prevents exposure and occlusion
   // changes from cutting seams through uniformly coloured surfaces.
-  for (let step = 0; step < 6; step++) {
+  for (let step = 0; step < 4; step++) {
     temp.set(colour);
     for (let j = 0; j < n; j++) {
       const k = j * 4;
@@ -193,11 +193,12 @@ export function complete(s: Skin, rgba: Uint8ClampedArray, score: Float32Array, 
         num += w;
       }
       if (!num) continue;
-      colour[k] = 0.26 * temp[k] + (0.74 * a) / num;
-      colour[k + 1] = 0.26 * temp[k + 1] + (0.74 * b) / num;
-      colour[k + 2] = 0.26 * temp[k + 2] + (0.74 * c) / num;
+      colour[k] = 0.38 * temp[k] + (0.62 * a) / num;
+      colour[k + 1] = 0.38 * temp[k + 1] + (0.62 * b) / num;
+      colour[k + 2] = 0.38 * temp[k + 2] + (0.62 * c) / num;
     }
   }
+  const diffuse = vol ? ambient(vol, s) : undefined;
   for (let q = 0; q < s.count; q++) {
     const i = id[q],
       k = 4 * owner[q],
@@ -209,9 +210,11 @@ export function complete(s: Skin, rgba: Uint8ClampedArray, score: Float32Array, 
       Math.abs(colour[k + 2] - rgba[4 * i + 2]),
     );
     const mix =
-      (clamp(Math.sqrt(score[i] * 1200), 0, 1) * (0.76 + 0.2 * Math.max(0, ny))) / (1 + (delta / 81) ** 2);
+      (clamp(Math.sqrt(score[i] * 3600), 0, 1) * (0.93 + 0.06 * Math.max(0, ny))) / (1 + (delta / 93) ** 3);
     const shade =
-      (0.855 + 0.14 * ny - 0.059 * normal[3 * q] - 0.025 * normal[3 * q + 2]) * (1 - 0.24 * Math.exp(-h * 8));
+      (0.898 + 0.166 * ny - 0.095 * normal[3 * q] - 0.039 * normal[3 * q + 2]) *
+      (1 - 0.32 * Math.exp(-h * 8)) *
+      (diffuse?.[q] ?? 1);
     for (let c = 0; c < 3; c++) {
       const hidden = colour[k + 3] ? colour[k + c] : [169, 150, 128][c];
       rgba[i * 4 + c] = (rgba[i * 4 + c] * mix + hidden * (1 - mix)) * shade;
@@ -283,4 +286,73 @@ export function complete(s: Skin, rgba: Uint8ClampedArray, score: Float32Array, 
         }
     }
   }
+}
+
+// Estimate ambient occlusion only once per vertex during authoring.
+// A cosine-weighted kernel near the surface darkens recesses and seams.
+// The client receives the result as part of the existing colour map.
+function ambient(vol: Volume, skin: Skin) {
+  const { xyz, normals, faces } = skin.mesh;
+  const { w, h, ny, dx, dy, dz, x0, z0, field } = vol;
+  const neighbours = xyz.map(() => [] as number[]);
+  for (const { idx } of faces) for (let i = 0; i < 4; i++) neighbours[idx[i]].push(idx[(i + 1) % 4]);
+  const ao = new Float32Array(xyz.length);
+  const directions = Array.from({ length: 36 }, (_, i) => {
+    const y = (i + 0.5) / 18 - 1,
+      r = Math.sqrt(1 - y * y);
+    return [Math.sin(i * 2.399963) * r, y, Math.cos(i * 2.399963) * r];
+  });
+  const steps = [dy * 1.36, dy * 2.3, dy * 3.75, dy * 5.6, dy * 8];
+  for (let i = 0; i < xyz.length; i++) {
+    const [x, y, z] = xyz[i],
+      [nx, ny0, nz] = normals[i];
+    let occ = 0,
+      mass = 0;
+    for (const [a, b, c] of directions) {
+      const dot = nx * a + ny0 * b + nz * c;
+      if (dot < 0.065) continue;
+      const weight = dot * (1 + 0.36 * b);
+      mass += weight;
+      for (const r of steps) {
+        const j = Math.round((x - x0) / dx + 0.45 * nx + (a * r) / dx);
+        const k = Math.round((z - z0) / dz + 0.45 * nz + (c * r) / dz);
+        const m = Math.round((y + b * r) / dy + 0.45 * ny0 + 0.5);
+        if (j < 0 || k < 0 || j >= w || k >= h || m >= ny) break;
+        if (m <= 0 || field[j + w * (k + m * h)] > 0.04) {
+          occ += weight / (1 + 8 * r * r);
+          break;
+        }
+      }
+    }
+    ao[i] = occ / (mass + 0.00001);
+  }
+  for (let pass = 0; pass < 2; pass++) {
+    const raw = ao.slice();
+    for (let k = 0; k < ao.length; k++) {
+      let sum = raw[k] * 1.2,
+        count = 1.2;
+      for (const j of neighbours[k]) {
+        sum += raw[j];
+        count++;
+      }
+      ao[k] = sum / count;
+    }
+  }
+  const { owner, pos } = skin.samples;
+  const out = new Float32Array(skin.count);
+  for (let q = 0; q < skin.count; q++) {
+    const k = owner[q];
+    let sum = 0,
+      n = 0;
+    for (let j = -1; j < neighbours[k].length; j++) {
+      const i = j < 0 ? k : neighbours[k][j];
+      const v = xyz[i];
+      const d = (v[0] - pos[q * 3]) ** 2 + (v[1] - pos[q * 3 + 1]) ** 2 + (v[2] - pos[q * 3 + 2]) ** 2;
+      const w = 1 / (0.095 * dy * dy + d);
+      sum += w * ao[i];
+      n += w;
+    }
+    out[q] = 1 - 0.68 * (sum / n);
+  }
+  return out;
 }

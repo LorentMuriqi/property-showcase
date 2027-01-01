@@ -1,3 +1,4 @@
+import { fitFronts } from "./fronts";
 import { fitPanels } from "./panels";
 import { bounds, type Relief } from "./atlas";
 import { W, H, type Shot } from "./field";
@@ -16,6 +17,8 @@ export type Volume = {
   dz: number;
   dy: number;
   field: Float32Array;
+  // Internal authoring data. Only UV island / wall pairs are published.
+  returns?: { wall: number; left: number; right: number; deep: number }[];
 };
 const clip = (x: number) => Math.max(-1, Math.min(1, x));
 
@@ -32,7 +35,7 @@ export function integrate(
   const dx = (right - left) / (w - 1),
     dz = (bottom - top) / (h - 1),
     dy = step,
-    ny = Math.ceil(1.32 / dy) + 2;
+    ny = Math.min(32, Math.ceil(Math.min(room.height - 0.12, dy <= 0.085 ? 1.68 : 1.32) / dy) + 2);
   const height = atob(prior.data);
   const cap = new Float32Array(w * h);
   const field = new Float32Array(w * h * ny).fill(-1);
@@ -243,10 +246,15 @@ export function integrate(
     if (ids.length * dx * dz > 1.02) continue;
     let edge = 0;
     const votes = new Uint16Array(shots.length);
+    const silhouette = new Uint16Array(shots.length);
+    let stable = 0;
+    const peaks = ids.map(k => occupied(k)).sort((a, b) => a - b);
+    const mode = peaks[Math.floor(peaks.length / 2)];
     for (const i of ids) {
       const x = left + (i % w) * dx,
         z = top + Math.floor(i / w) * dz;
       const y = (occupied(i) - 0.48) * dy;
+      if (Math.abs(occupied(i) - mode) <= 1) stable++;
       if (Math.min(x - left, z - top, right - x, bottom - z) < 0.54) edge++;
       for (let j = 0; j < shots.length; j++) {
         const { c, depth } = shots[j],
@@ -263,12 +271,33 @@ export function integrate(
           }
         }
         if (hit) votes[j]++;
+        // A true independent silhouette has a measured top followed
+        // by more distant surfaces. Reflections and door jambs can agree
+        // at a single height while never showing a free upper contour.
+        const row = Math.floor((0.5 - Math.atan2(y - c.y, r) / Math.PI) * H);
+        const behind = row - clamp(Math.ceil(7 / (r + 0.12)), 3, 12);
+        const top = depth[row * W + u],
+          back = depth[behind * W + u];
+        if (
+          top > 0 &&
+          back > 0 &&
+          Math.abs(top - Math.hypot(r, y - c.y)) < 0.1 + 0.06 * r &&
+          back * Math.cos((0.5 - (behind + 0.5) / H) * Math.PI) > r + 0.11 + 0.037 * r
+        )
+          silhouette[j]++;
       }
     }
-    if (edge > 0.23 * ids.length && votes.filter(q => q > 0.19 * ids.length).length < 2)
+    const unverified = edge > 0.23 * ids.length && votes.filter(q => q > 0.19 * ids.length).length < 2;
+    const weakContour =
+      edge > 0.20 * ids.length &&
+      stable < 0.82 * ids.length &&
+      !silhouette.some(count => count > ids.length * 0.25) &&
+      silhouette.filter(count => count > ids.length * 0.19).length < 2;
+    if (unverified || weakContour)
       for (const i of ids) for (let j = 1; j < ny - 1; j++) field[i + plane * j] = -0.8;
   }
 
+  fitFronts(room, volume, shots, photos);
   return volume;
 }
 

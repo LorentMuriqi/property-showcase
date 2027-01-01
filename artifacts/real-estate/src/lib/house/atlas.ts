@@ -9,6 +9,8 @@ export type Solid = [number, number, number, number, number] | Block;
 export type Relief = { w: number; h: number; data: string };
 export type Atlas = {
   mesh?: string;
+  /** UV island index and its supporting wall. Absent for freestanding surfaces. */
+  wallTiles?: [number, number][];
   refineSurfaces?: boolean;
   relief?: Relief;
   v: 1 | 2;

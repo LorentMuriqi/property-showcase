@@ -414,17 +414,46 @@ async function readAtlas(asset: Atlas, budget: number) {
   ctx.drawImage(el, 0, 0, budget, budget);
   return reduced;
 }
-function decodeMesh(encoded: string, planes: Patch[], room: Space, size: number) {
+function decodeMesh(
+  encoded: string,
+  planes: Patch[],
+  room: Space,
+  size: number,
+  behind?: Atlas["wallTiles"],
+) {
   const mesh = decode(room, encoded),
     { tiles, patches, planes: shell } = layout(room, mesh, size);
   for (const [i, p] of shell.entries()) planes[i] = p;
   const positions: number[] = [],
     uv: number[] = [],
     indices: number[] = [];
+  const following = new Map<number, number>();
+  if (Array.isArray(behind) && behind.length <= tiles.length) {
+    for (const pair of behind) {
+      if (!Array.isArray(pair) || pair.length !== 2) continue;
+      const [tile, wall] = pair;
+      if (
+        Number.isInteger(tile) &&
+        tile >= 0 &&
+        tile < tiles.length &&
+        Number.isInteger(wall) &&
+        wall >= 0 &&
+        wall < room.walls.length
+      )
+        following.set(tile, wall);
+    }
+  }
+  const sides = new Map<number, number[]>();
   const seen = new Uint32Array(mesh.xyz.length),
     ids = new Uint32Array(mesh.xyz.length);
   for (const [i, t] of tiles.entries()) {
     const p = patches[i];
+    const wall = following.get(i);
+    let target = indices;
+    if (wall !== undefined) {
+      if (!sides.has(wall)) sides.set(wall, []);
+      target = sides.get(wall)!;
+    }
     const vertex = (k: number) => {
       if (seen[k] === i + 1) return ids[k];
       seen[k] = i + 1;
@@ -442,19 +471,52 @@ function decodeMesh(encoded: string, planes: Patch[], room: Space, size: number)
         v1 = vertex(b),
         v2 = vertex(c),
         v3 = vertex(d);
-      if (dist(a, c) <= dist(b, d)) indices.push(v0, v1, v2, v0, v2, v3);
-      else indices.push(v0, v1, v3, v1, v2, v3);
+      if (dist(a, c) <= dist(b, d)) target.push(v0, v1, v2, v0, v2, v3);
+      else target.push(v0, v1, v3, v1, v2, v3);
     }
   }
   const g = new T.BufferGeometry();
   g.setAttribute("position", new T.Float32BufferAttribute(positions, 3));
   g.setAttribute("uv", new T.Float32BufferAttribute(uv, 2));
+  // All surfaces still use a single draw call. Only update the small
+  // suffix of the index buffer when a supporting wall changes side.
+  const first = indices.length;
+  const movable = Array.from(sides, ([id, list]) => {
+    const [x, z] = room.walls[id],
+      [u, v] = room.walls[(id + 1) % room.walls.length];
+    for (const index of list) indices.push(index);
+    return { x: z - v, z: u - x, visible: true, list };
+  });
   g.setIndex(indices);
+  if (movable.length) {
+    const buffer = g.getIndex()!;
+    g.userData.cutAttached = (x: number, z: number) => {
+      let changed = false;
+      for (const part of movable) {
+        const next = part.x * x + part.z * z > 0;
+        if (next !== part.visible) changed = true;
+        part.visible = next;
+      }
+      if (!changed) return;
+      let count = first;
+      for (const part of movable)
+        if (part.visible) {
+          buffer.array.set(part.list, count);
+          count += part.list.length;
+        }
+      g.setDrawRange(0, count);
+      if (count > first) {
+        buffer.clearUpdateRanges();
+        buffer.addUpdateRange(first, count - first);
+        buffer.needsUpdate = true;
+      }
+    };
+  }
   return g;
 }
 function bindAtlas(job: Job, asset: Atlas) {
   const planes = chart(job.room, asset.blocks, asset.size);
-  const mesh = asset.mesh ? decodeMesh(asset.mesh, planes, job.room, asset.size) : undefined;
+  const mesh = asset.mesh ? decodeMesh(asset.mesh, planes, job.room, asset.size, asset.wallTiles) : undefined;
   const uv = (r: Patch, u: number, v: number) => [
     (r.px + r.sw * u) / asset.size,
     (r.py + r.sh * v) / asset.size,
@@ -627,6 +689,7 @@ export function renderHouse(input: Input) {
     const rim = keep(new T.MeshBasicMaterial({ color: 0x41525a, side: T.DoubleSide }));
     const slices: { walls: T.Mesh; full: T.BufferGeometry; cut: T.BufferGeometry; top: T.Mesh }[] = [];
     const details: T.Mesh[] = [];
+    const cutAttached: Array<(x: number, z: number) => void> = [];
     let photos = input.photos,
       started = false,
       short = false;
@@ -730,6 +793,7 @@ export function renderHouse(input: Input) {
         view.lookAt(target);
         view.updateProjectionMatrix();
         view.updateMatrixWorld();
+        if (cutAttached.length) for (const update of cutAttached) update(Math.sin(angle), Math.cos(angle));
         renderer.render(scene, view);
       } catch {
         input.fail();
@@ -1110,6 +1174,7 @@ export function renderHouse(input: Input) {
             j.material = mat;
             if (photos) j.floor.material = j.walls.material = mat;
             if (g) {
+              if (g.userData.cutAttached) cutAttached.push(g.userData.cutAttached);
               const item = new T.Mesh(keep(g), mat);
               item.visible = photos;
               item.userData.scene = j.scene.id;

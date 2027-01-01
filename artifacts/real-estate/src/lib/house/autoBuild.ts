@@ -13,6 +13,7 @@ export type BuildParams = {
   roomSets: number[][];
   map?: boolean;
   force?: boolean;
+  photoOnly?: boolean;
   progress?: (value: Progress) => void;
   owner: string;
   client: boolean;
@@ -53,12 +54,22 @@ function detailCount(model: Model) {
   );
 }
 
-async function analyse(p: BuildParams, signal: AbortSignal, report: Report): Promise<Model> {
+async function analyse(
+  p: BuildParams,
+  signal: AbortSignal,
+  report: Report,
+  devices: Set<"gpu" | "cpu">,
+): Promise<Model> {
   const { plan, scenes } = p;
   const count = scenes.length;
-  report("Po kontrolloj skenat e tour.json…");
-  const guide = await registration(p, signal);
+  report(p.photoOnly ? "Po rindërtoj nga panoramat…" : "Po kontrolloj skenat e tour.json…");
+  // A calibrated tour normally keeps its authored layout. Only the
+  // editor's explicit photo-only choice bypasses the embedded guide.
+  const guide = p.photoOnly ? null : await registration(p, signal);
   check(signal);
+  if (p.enable && !guide && p.photoOnly === false && plan.auto3d?.build?.photoOnly === true) {
+    throw Error("Nuk u gjet kalibrim i vlefshëm në tour.json. Modeli i ruajtur mbetet aktiv.");
+  }
   if (guide) {
     report("U verifikuan pozicionet e kalibruara · " + count + "/" + count);
     p.progress?.({ flat: 97, volume: 10 });
@@ -153,6 +164,7 @@ async function analyse(p: BuildParams, signal: AbortSignal, report: Report): Pro
       worker.onmessage = ({ data }) => {
         arm();
         if (data.stereoDevice === "gpu" || data.stereoDevice === "cpu") {
+          devices.add(data.stereoDevice);
           device = data.stereoDevice === "gpu" ? " · Krahasimi 3D me GPU lokale" : " · Krahasimi 3D me CPU";
           status(current);
           return;
@@ -311,12 +323,14 @@ export async function buildAuto(p: BuildParams, signal: AbortSignal, report: Rep
   const active = plan.auto3d;
   const same = active?.owner === owner && active.client === client;
   const old = same ? active : undefined;
+  const devices = new Set<"gpu" | "cpu">();
+  const photoOnly = p.photoOnly ?? (old?.build?.v === 1 && old.build.photoOnly === true);
   const flat = p.map ?? old?.sheet?.enabled ?? false;
   const hasPhotos = p.scenes.length > 0;
   const needVolume = !!(
     enable &&
     hasPhotos &&
-    (p.force || !old?.key || old.stamp !== stamp || old.unavailable)
+    (p.force || photoOnly !== !!old?.build?.photoOnly || !old?.key || old.stamp !== stamp || old.unavailable)
   );
   const needSheet = !!(
     flat &&
@@ -352,7 +366,7 @@ export async function buildAuto(p: BuildParams, signal: AbortSignal, report: Rep
     }
   }
   if (needVolume || (needSheet && !layout)) {
-    layout = await analyse({ ...p, enable: needVolume }, signal, report);
+    layout = await analyse({ ...p, enable: needVolume, photoOnly }, signal, report, devices);
     if (layout.unavailable && (!layout.stereo || !!old?.key || !needVolume))
       throw Error(
         "Nuk u hap motori i thellësisë. Kontrollo skedarët te engine dhe rifresko faqen. Modeli i ruajtur nuk ndryshoi.",
@@ -383,6 +397,14 @@ export async function buildAuto(p: BuildParams, signal: AbortSignal, report: Rep
     ? {
         ...blank,
         key: uuid(),
+        build: {
+          v: 1,
+          at: Date.now(),
+          backend:
+            devices.size > 1 ? "fallback" : devices.has("gpu") ? "gpu" : devices.has("cpu") ? "cpu" : "none",
+          meshRooms: Object.values(model.atlases ?? {}).filter(a => !!a.mesh).length,
+          ...(photoOnly ? { photoOnly: true } : {}),
+        },
         ...(model.calibrated ? { calibrated: true } : {}),
         rooms: model.levels.reduce((n, l) => n + l.rooms.length, 0),
         used: model.used,
@@ -390,7 +412,7 @@ export async function buildAuto(p: BuildParams, signal: AbortSignal, report: Rep
         separate: model.separate,
         ai: model.ai,
         stereo: model.stereo,
-        unavailable: model.unavailable,
+        ...(model.unavailable ? { unavailable: true } : {}),
       }
     : old && hasPhotos
       ? { ...old, enabled: enable }

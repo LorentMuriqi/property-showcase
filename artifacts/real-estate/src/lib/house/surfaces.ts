@@ -18,7 +18,7 @@ async function encode(pixels: Uint8ClampedArray, size: number, compact = false) 
     ctx.putImageData(frame, 0, 0);
     let format = "image/webp";
     const compress = (q: number) => new Promise<Blob | null>(resolve => canvas.toBlob(resolve, format, q));
-    for (const quality of compact ? [0.83, 0.75, 0.66] : [0.9, 0.79, 0.66]) {
+    for (const quality of compact ? [0.81, 0.75, 0.66] : [0.9, 0.79, 0.66]) {
       let blob = await compress(quality);
       // Some browsers decode WebP but only encode PNG or JPEG.
       if (!blob || blob.type !== format) {
@@ -79,7 +79,7 @@ export async function bakeSurfaces(
   const total = tasks.reduce((n, j) => n + j.shots.length, 0);
   const quality = limited || total > 36 ? 2048 : total <= 8 && memory >= 6 ? 6144 : 3456;
   const worker = new Worker(new URL("./surface.worker.ts", import.meta.url), { type: "module" });
-  let mesh: string | undefined;
+  let mesh: string | undefined, wallTiles: Atlas["wallTiles"];
   const send = (message: unknown, transfer: Transferable[] = []) =>
     new Promise<Uint8ClampedArray>((resolve, reject) => {
       check(signal);
@@ -103,7 +103,10 @@ export async function bakeSurfaces(
         done();
         if (data.error) reject(Error(data.error));
         else {
-          if (data.mesh) mesh = data.mesh;
+          if (data.mesh) {
+            mesh = data.mesh;
+            wallTiles = data.wallTiles;
+          }
           resolve(data.pixels);
         }
       };
@@ -141,6 +144,7 @@ export async function bakeSurfaces(
                       : 1536;
       const relief = registration.relief?.[shape.id];
       mesh = undefined;
+      wallTiles = undefined;
       const volume = registration.volumes?.[shape.id];
       await send(
         {
@@ -178,8 +182,10 @@ export async function bakeSurfaces(
       const pixels = await send({ type: "finish" });
       const image = await encode(pixels, size, !!mesh);
       const item: Atlas = { v: 2, image, blocks, size, views: shots.length };
-      if (mesh) item.mesh = mesh;
-      else if (relief) item.relief = relief;
+      if (mesh) {
+        item.mesh = mesh;
+        if (wallTiles) item.wallTiles = wallTiles;
+      } else if (relief) item.relief = relief;
       if (registration.refineSurfaces) item.refineSurfaces = true;
       const used = JSON.stringify(item).length + 20;
       if (used > budget) {
