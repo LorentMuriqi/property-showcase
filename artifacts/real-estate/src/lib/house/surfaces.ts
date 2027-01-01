@@ -7,7 +7,7 @@ import { photoFrame, type Registration } from "./capture";
 function check(signal: AbortSignal) {
   if (signal.aborted) throw new DOMException("Anuluar", "AbortError");
 }
-async function encode(pixels: Uint8ClampedArray, size: number) {
+async function encode(pixels: Uint8ClampedArray, size: number, compact = false) {
   const canvas = document.createElement("canvas");
   canvas.width = canvas.height = size;
   const ctx = canvas.getContext("2d");
@@ -18,7 +18,7 @@ async function encode(pixels: Uint8ClampedArray, size: number) {
     ctx.putImageData(frame, 0, 0);
     let format = "image/webp";
     const compress = (q: number) => new Promise<Blob | null>(resolve => canvas.toBlob(resolve, format, q));
-    for (const quality of [0.9, 0.79, 0.66]) {
+    for (const quality of compact ? [0.83, 0.75, 0.66] : [0.9, 0.79, 0.66]) {
       let blob = await compress(quality);
       // Some browsers decode WebP but only encode PNG or JPEG.
       if (!blob || blob.type !== format) {
@@ -79,6 +79,7 @@ export async function bakeSurfaces(
   const total = tasks.reduce((n, j) => n + j.shots.length, 0);
   const quality = limited || total > 36 ? 2048 : total <= 8 && memory >= 6 ? 6144 : 3456;
   const worker = new Worker(new URL("./surface.worker.ts", import.meta.url), { type: "module" });
+  let mesh: string | undefined;
   const send = (message: unknown, transfer: Transferable[] = []) =>
     new Promise<Uint8ClampedArray>((resolve, reject) => {
       check(signal);
@@ -101,7 +102,10 @@ export async function bakeSurfaces(
       worker.onmessage = ({ data }) => {
         done();
         if (data.error) reject(Error(data.error));
-        else resolve(data.pixels);
+        else {
+          if (data.mesh) mesh = data.mesh;
+          resolve(data.pixels);
+        }
       };
       try {
         worker.postMessage(message, transfer);
@@ -117,20 +121,40 @@ export async function bakeSurfaces(
   try {
     for (const task of tasks) {
       const { space: shape, blocks, shots } = task;
-      const size = limited
-        ? 768
-        : tasks.length > 64
-          ? 512
-          : tasks.length > 24
+      const size =
+        registration.volumes?.[shape.id] && tasks.length <= 4
+          ? limited
+            ? 1024
+            : 1536
+          : limited
             ? 768
-            : tasks.length > 10
-              ? 1024
-              : tasks.length > 4
-                ? 1280
-                : shots.length > 2
-                  ? 2048
-                  : 1536;
-      await send({ type: "begin", room: shape, blocks, size, automatic: !guided });
+            : tasks.length > 64
+              ? 512
+              : tasks.length > 24
+                ? 768
+                : tasks.length > 10
+                  ? 1024
+                  : tasks.length > 4
+                    ? 1280
+                    : shots.length > 2
+                      ? 2048
+                      : 1536;
+      const relief = registration.relief?.[shape.id];
+      mesh = undefined;
+      const volume = registration.volumes?.[shape.id];
+      await send(
+        {
+          type: "begin",
+          room: shape,
+          blocks,
+          size,
+          automatic: !guided,
+          relief,
+          volume,
+          refineSurfaces: registration.refineSurfaces,
+        },
+        volume ? [volume.field.buffer] : [],
+      );
       for (const s of shots) {
         check(signal);
         report("Teksturat 3D · panorama " + (processed + 1) + "/" + total);
@@ -140,7 +164,11 @@ export async function bakeSurfaces(
           const pixels = canvas.getContext("2d")!.getImageData(0, 0, canvas.width, canvas.height).data;
           const width = canvas.width;
           canvas.width = canvas.height = 1;
-          await send({ type: "photo", camera: s.view, width, pixels }, [pixels.buffer]);
+          const radial = registration.ranges?.[s.scene.id];
+          await send(
+            { type: "photo", camera: s.view, width, pixels, range: radial },
+            radial ? [pixels.buffer, radial.buffer] : [pixels.buffer],
+          );
         } finally {
           canvas.width = canvas.height = 1;
         }
@@ -148,8 +176,11 @@ export async function bakeSurfaces(
         p.progress?.({ flat: 97, volume: Math.floor(97 - range + (range * processed) / total) });
       }
       const pixels = await send({ type: "finish" });
-      const image = await encode(pixels, size);
+      const image = await encode(pixels, size, !!mesh);
       const item: Atlas = { v: 2, image, blocks, size, views: shots.length };
+      if (mesh) item.mesh = mesh;
+      else if (relief) item.relief = relief;
+      if (registration.refineSurfaces) item.refineSurfaces = true;
       const used = JSON.stringify(item).length + 20;
       if (used > budget) {
         if (guided) throw Error("Teksturat e kalojnë kufirin e modelit.");

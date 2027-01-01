@@ -6,7 +6,17 @@ import { type Space, type XY } from "./geometry";
 // edge radius, neutral colour for hidden surfaces and a photographed-face mask.
 export type Block = [number, number, number, number, number, number, number, number, number];
 export type Solid = [number, number, number, number, number] | Block;
-export type Atlas = { v: 1 | 2; size: number; blocks: Solid[]; image: string; views: number };
+export type Relief = { w: number; h: number; data: string };
+export type Atlas = {
+  mesh?: string;
+  refineSurfaces?: boolean;
+  relief?: Relief;
+  v: 1 | 2;
+  size: number;
+  blocks: Solid[];
+  image: string;
+  views: number;
+};
 export type Patch = {
   x: number;
   y: number;
@@ -31,7 +41,7 @@ export function bounds({ walls }: Space) {
 }
 // A stable chart for each plane, shared by the authoring worker and Three.
 // Leave a gutter so interpolation near an edge cannot sample its neighbour.
-export function chart(room: Space, blocks: Solid[], size: number) {
+export function chart(room: Space, blocks: Solid[], size: number, tiles: { w: number; h: number }[] = []) {
   const list: Patch[] = [];
   function add(
     x: number,
@@ -78,6 +88,7 @@ export function chart(room: Space, blocks: Solid[], size: number) {
         list[first + i].side = i;
       }
   }
+  for (const t of tiles) add(0, 0, 0, 1, 0, t.w, t.h, false, true);
   const order = list.slice().sort((a, b) => b.h - a.h || b.w - a.w);
   const area = list.reduce((n, r) => n + r.w * r.h, 0);
   for (let scale = Math.min(155, size / Math.sqrt(area)); scale > 0.01; scale *= 0.94) {
@@ -128,6 +139,16 @@ export function validBlock(b: unknown, height: number): b is Block {
     b[8] <= 31
   );
 }
+function surfaceGrid(g: Relief) {
+  return (
+    !!g &&
+    [g.w, g.h].every(v => Number.isInteger(v) && v >= 3 && v <= 265) &&
+    typeof g.data === "string" &&
+    g.data.length === 4 * Math.ceil((g.w * g.h) / 3) &&
+    /^[A-Za-z0-9+/]+={0,2}$/.test(g.data) &&
+    (g.data.endsWith("==") ? 1 : g.data.endsWith("=") ? 2 : 0) === (g.w * g.h) % 3
+  );
+}
 export function validSurface(a: unknown, height: number): a is Atlas {
   const t = a as Atlas | null;
   return (
@@ -140,6 +161,15 @@ export function validSurface(a: unknown, height: number): a is Atlas {
     Array.isArray(t.blocks) &&
     t.blocks.length <= 72 &&
     t.blocks.every(b => validBlock(b, height)) &&
+    (t.mesh === undefined ||
+      (!t.blocks.length &&
+        t.relief === undefined &&
+        typeof t.mesh === "string" &&
+        t.mesh.length >= 48 &&
+        t.mesh.length <= 270000 &&
+        t.mesh.length % 4 === 0 &&
+        /^[A-Za-z0-9+/]+={0,2}$/.test(t.mesh))) &&
+    (t.relief === undefined || (!t.blocks.length && surfaceGrid(t.relief))) &&
     typeof t.image === "string" &&
     t.image.length < 2300001 &&
     (t.image.startsWith("UklGR") || t.image.startsWith("/9j/")) &&

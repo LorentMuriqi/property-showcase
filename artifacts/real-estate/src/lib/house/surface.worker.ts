@@ -1,11 +1,24 @@
 // Bake visible texels from registered panoramas into a single light-weight
 // material per room. Nothing from this worker runs in the public panorama.
-import { chart, surfacePoint, type Block, type Patch } from "./atlas";
+import { extract, type Volume } from "./volume";
+import { encode, decode } from "./net";
+import { unwrap, type Skin } from "./unwrap";
+import { paint, complete, shadeColumn } from "./paint";
+import { chart, surfacePoint, type Block, type Patch, type Relief } from "./atlas";
 import { wallDistance, TAU, type Camera, type Space } from "./geometry";
 
 type Input =
-  | { type: "begin"; room: Space; blocks: Block[]; size: number; automatic: boolean }
-  | { type: "photo"; camera: Camera; width: number; pixels: Uint8ClampedArray }
+  | {
+      type: "begin";
+      room: Space;
+      blocks: Block[];
+      size: number;
+      automatic: boolean;
+      refineSurfaces?: boolean;
+      volume?: Volume;
+      relief?: Relief;
+    }
+  | { type: "photo"; camera: Camera; width: number; pixels: Uint8ClampedArray; range?: Float32Array }
   | { type: "finish" };
 let size = 0,
   automatic = false,
@@ -14,6 +27,22 @@ let size = 0,
   blocks: Block[],
   rgba: Uint8ClampedArray,
   score: Float32Array;
+let vol: Volume | undefined, skin: Skin | undefined, encoded: string | undefined;
+let grid: Relief | undefined;
+let detailed = false;
+let elevation = "";
+function heightAt(u: number, v: number) {
+  if (!grid || u < 0 || u >= 1 || v < 0 || v >= 1) return 0;
+  const x = u * (grid.w - 1),
+    z = v * (grid.h - 1),
+    ix = Math.floor(x),
+    iz = Math.floor(z),
+    a = x - ix,
+    b = z - iz,
+    k = iz * grid.w + ix;
+  const row = (k: number) => elevation.charCodeAt(k) * (1 - a) + elevation.charCodeAt(k + 1) * a;
+  return 0.01 * ((1 - b) * row(k) + b * row(k + grid.w));
+}
 const pi = Math.PI;
 const wrap = (n: number) => n - Math.floor(n);
 
@@ -35,6 +64,21 @@ function visibility(c: Camera, w: number) {
     const wall = convex ? Infinity : wallDistance(room.walls, c, a);
     const offset = x * h;
     depth.fill(wall, offset, offset + h);
+    if (vol) shadeColumn(vol, c, 1 / invX, 1 / invZ, wall, h, offset, depth, owners);
+    if (grid) {
+      const floor = planes[0];
+      let start = h;
+      for (let r = 0.2; r < Math.min(wall, Math.hypot(floor.w, floor.h)); r += 0.028) {
+        const y = heightAt((c.x + r / invX - floor.x) / floor.w, (c.z + r / invZ - floor.z) / floor.h);
+        if (y < 0.06) continue;
+        const first = Math.floor(h * (0.5 - Math.atan2(y - c.y, r) / pi));
+        if (first >= start) continue;
+        const end = Math.min(start, Math.ceil(h * (0.5 + Math.atan2(c.y, r) / pi)));
+        depth.fill(r, offset + first, offset + end);
+        owners.fill(1, offset + first, offset + end);
+        start = first;
+      }
+    }
     for (let j = 0; j < blocks.length; j++) {
       const b = blocks[j];
       const x0 = (b[0] - c.x) * invX,
@@ -61,10 +105,11 @@ function visibility(c: Camera, w: number) {
   }
   return { depth, owners };
 }
-function project(c: Camera, width: number, source: Uint8ClampedArray) {
+function project(c: Camera, width: number, source: Uint8ClampedArray, range?: Float32Array) {
   const horizon = size >= 1280 ? 1024 : 640,
     half = horizon / 2;
   const { depth, owners } = visibility(c, horizon);
+  if (skin && range) paint(skin, c, rgba, score, width, source, horizon, depth, range);
   const occluded = (index: number, r: number) => owners[index] && depth[index] + 0.035 < r;
   for (const p of planes) {
     const obj = p.block,
@@ -102,50 +147,83 @@ function project(c: Camera, width: number, source: Uint8ClampedArray) {
     for (let j = 0; j < p.sh; j++) {
       const v = (j + 0.5) / p.sh;
       for (let k = 0; k < p.sw; k++) {
-        const { x, y, z } = surfacePoint(p, (k + 0.5) / p.sw, v);
+        const { x, y: base, z } = surfacePoint(p, (k + 0.5) / p.sw, v);
+        const y = grid && p.horizontal ? heightAt((k + 0.5) / p.sw, v) : base;
         const dx = x - c.x,
           dy = y - c.y,
           dz = z - c.z;
         const r2 = dx * dx + dz * dz,
           r = Math.sqrt(r2);
         if (r < 0.09 && p.horizontal && !obj) continue;
+        if (detailed && p.horizontal && !obj && y === 0 && r > 3.16) continue;
         const i = (j + p.py) * size + k + p.px;
         const floor = !obj && p.horizontal;
         const quality = (ratio * facing) / (0.24 + r2 + dy * dy) + (1 - ratio) * rank;
         // A whole vertical column shares the same view preference. Picking a
         // different camera at eye level would cut circular seams in the wall.
         const wall = !floor && !obj;
-        const q = floor
+        let q = floor
           ? Math.min(1, (r - 0.09) / 0.58) * quality ** 3
           : wall
             ? (facing / (0.36 + r2)) ** 3
             : quality;
+        if (wall && detailed) {
+          const proximity = facing / (0.32 + r2);
+          const fixed = facing / (0.32 + center * center);
+          q = (0.35 * proximity + 0.65 * fixed) ** 3;
+        }
         if (obj && q <= score[i]) continue;
         const a = Math.atan2(dx, -dz) / TAU + 0.5,
           t = 0.5 - Math.atan2(dy, r) / pi;
         const d = (Math.floor(a * horizon) % horizon) * half + Math.min(half - 1, Math.floor(t * half));
-        if ((!own || owners[d] !== own) && depth[d] + 0.025 + r * 0.018 < r) continue;
-        if (!obj && owners[d] && depth[d] + 0.005 < r) continue;
-        if (
-          !obj &&
-          ((owners[d + 2] && depth[d + 2] + 0.05 < r) || (owners[d - 2] && depth[d - 2] + 0.05 < r))
-        )
-          continue;
-        // Dilate the occluder on the receiving plane only. Small pose
-        // residuals otherwise duplicate highlights on the wall or floor.
-        if (automatic && !obj && blocks.length) {
-          const margin = floor ? 0.11 : 0.08;
-          const step = Math.min(14, Math.max(2, Math.ceil((margin * horizon) / (TAU * (r + 0.08)))));
-          const column = d - (d % half);
-          const before = d - step * half,
-            after = d + step * half;
+        if ((grid || skin) && range) {
+          const u = wrap(a - c.offset / TAU);
+          const n = Math.round(Math.sqrt(2 * range.length));
+          const ref = range[Math.floor(u * n) + n * Math.min(n / 2 - 1, Math.floor((t * n) / 2))];
+          const length = Math.sqrt(r2 + dy * dy),
+            gap = ref ? length - ref : 0;
+          const front = owners[d] !== 0;
+          if (depth[d] + (front && y > 0.07 ? 0.14 : 0.075) + 0.012 * r < r) continue;
+          if (!y && gap > 0.17 + 0.085 * length) continue;
+          if (wall && gap > 0.34 + 0.21 * length) continue;
+          q /= 1 + Math.max(0, gap - 0.05) ** 2 * (floor ? 32 : 4);
+          if (skin && floor) {
+            if (front && depth[d] + 0.03 < r) continue;
+            if (gap > 0.11 + 0.06 * length) continue;
+          }
+          if (floor && y > 0.05) {
+            const step = 0.04;
+            const u = (k + 0.5) / p.sw;
+            const nx = heightAt(u - step / p.w, v) - heightAt(u + step / p.w, v);
+            const nz = heightAt(u, v - step / p.h) - heightAt(u, v + step / p.h);
+            const dot = (-dx * nx - dz * nz - dy * 2 * step) / Math.sqrt(nx * nx + nz * nz + 4 * step * step);
+            if (dot < -0.07) continue;
+            q *= Math.max(0.015, dot / length) ** 2 / (1 + Math.abs(gap) * 3);
+          }
+        } else {
+          if ((!own || owners[d] !== own) && depth[d] + 0.025 + r * 0.018 < r) continue;
+          if (!obj && owners[d] && depth[d] + 0.005 < r) continue;
           if (
-            occluded(before < 0 ? before + depth.length : before, r) ||
-            occluded(after >= depth.length ? after - depth.length : after, r) ||
-            occluded(Math.max(column, d - step), r) ||
-            occluded(Math.min(column + half - 1, d + step), r)
+            !obj &&
+            ((owners[d + 2] && depth[d + 2] + 0.05 < r) || (owners[d - 2] && depth[d - 2] + 0.05 < r))
           )
             continue;
+          // Dilate the occluder on the receiving plane only. Small pose
+          // residuals otherwise duplicate highlights on the wall or floor.
+          if ((automatic || detailed) && !obj && blocks.length) {
+            const margin = floor ? (detailed ? 0.206 : 0.11) : detailed ? 0.128 : 0.08;
+            const step = Math.min(14, Math.max(2, Math.ceil((margin * horizon) / (TAU * (r + 0.08)))));
+            const column = d - (d % half);
+            const before = d - step * half,
+              after = d + step * half;
+            if (
+              occluded(before < 0 ? before + depth.length : before, r) ||
+              occluded(after >= depth.length ? after - depth.length : after, r) ||
+              occluded(Math.max(column, d - step), r) ||
+              occluded(Math.min(column + half - 1, d + step), r)
+            )
+              continue;
+          }
         }
         const u = wrap(a - c.offset / TAU) * width - 0.5;
         // Keep the tripod and the panorama nadir away from the floor finish.
@@ -189,6 +267,25 @@ function finishPatch(p: Patch) {
     h = p.sh,
     n = w * h;
   const colour = b?.[7] ?? 0xbda989;
+  // Some thin supports project beyond their footprint because of parallax.
+  // Mask their immediate underside before filling the unobserved floor.
+  if (detailed && !grid && p.horizontal && !b) {
+    for (const part of blocks) {
+      const [x, z, x1, z1, y, base] = part;
+      if (base < 0.29 || y - base > 0.18 || Math.min(x1 - x, z1 - z) < 0.28) continue;
+      const margin = Math.max(0.15, Math.min(0.43, base * 0.63));
+      const i0 = Math.max(0, Math.floor((w * (x - p.x - margin)) / p.w)),
+        i1 = Math.min(w, Math.ceil((w * (x1 - p.x + margin)) / p.w));
+      for (
+        let j = Math.max(0, Math.floor((h * (z - p.z - margin)) / p.h));
+        j < Math.min(h, ((z1 - p.z + margin) * h) / p.h);
+        j++
+      ) {
+        const k = (j + p.py) * size + p.px;
+        score.fill(0, k + i0, k + i1);
+      }
+    }
+  }
   const layers: { w: number; h: number; rgb: Uint8ClampedArray }[] = [];
   let rgb: Uint8ClampedArray = new Uint8ClampedArray(n * 4);
   let count = 0;
@@ -261,6 +358,54 @@ function finishPatch(p: Patch) {
       rgb = l.rgb;
     }
   }
+  // Use texture from a visible floor patch to break up flat colour in
+  // parts of the floor that are occluded from every camera. Transfer only
+  // fine luminance variation, not objects or the colour of another plane.
+  if (detailed && p.horizontal && !b && !grid) {
+    const step = Math.max(12, Math.round((0.53 * w) / p.w));
+    let quality = 0,
+      seed = 0;
+    for (let j = step; j < h - step - 3; j += step)
+      for (let i = step; i < w - step - 3; i += step) {
+        let n = 0,
+          s = 0,
+          t = 0,
+          weight = 0;
+        for (let y = j; y < j + step; y += 3)
+          for (let x = i; x < i + step; x += 3) {
+            const id = (p.py + y) * size + p.px + x;
+            if (score[id] > 0.016) {
+              const lum = rgb[(y * w + x) * 4 + 1];
+              s += lum;
+              t += lum * lum;
+              n++;
+              weight += score[id];
+            }
+          }
+        if (n < (0.86 * step * step) / 9) continue;
+        const dev = Math.sqrt(Math.max(0, t / n - (s / n) ** 2));
+        const q = weight / (1 + 0.06 * Math.abs(dev - 10));
+        if (q > quality) {
+          quality = q;
+          seed = j * w + i;
+        }
+      }
+    if (quality) {
+      const sample = (i: number) => rgb[i * 4 + 1];
+      const idx = (a: number) => Math.min(a % (2 * step), 2 * step - 1 - (a % (2 * step)));
+      for (let j = 0; j < h; j++)
+        for (let i = 0; i < w; i++) {
+          const off = (p.py + j) * size + p.px + i;
+          if (score[off]) continue;
+          const source = seed + idx(j) * w + idx(i);
+          const detail =
+            sample(source) -
+            0.25 *
+              (sample(source - 2) + sample(source + 2) + sample(source - 2 * w) + sample(source + 2 * w));
+          for (let k = 0; k < 3; k++) rgb[4 * (j * w + i) + k] += Math.max(-10, Math.min(10, detail));
+        }
+    }
+  }
   // Contact shading anchors the reconstructed volumes to the support plane.
   const adjacent = p.horizontal
     ? blocks.filter(o => o !== b && o[5] >= p.y - 0.036 && o[5] - p.y < 0.24)
@@ -291,7 +436,54 @@ function finishPatch(p: Patch) {
             ao = Math.max(ao, ((1 - d / 0.05) * 0.25) / (1 + 140 * d + 4 * Math.max(o[5] - p.y, 0)));
         }
         fade *= 1 - ao;
+        if (detailed && !b) {
+          let shade = 0;
+          for (const o of blocks) {
+            const dx = Math.max(o[0] - x0, 0, x0 - o[2]),
+              dz = Math.max(o[1] - z0, 0, z0 - o[3]);
+            const d = dx * dx + dz * dz;
+            if (d > 0.24) continue;
+            shade = Math.max(shade, 0.29 / (1 + d * 33) / (1 + o[5] * 1.3));
+          }
+          fade *= 1 - shade;
+        }
       }
+      if (detailed && b) {
+        const du = Math.min((u + 0.5) / w, 1 - (u + 0.5) / w) * p.w,
+          dv = Math.min((v + 0.5) / h, 1 - (v + 0.5) / h) * p.h;
+        const rim = Math.max(0, 1 - Math.min(du, dv) / 0.035);
+        fade *= p.horizontal
+          ? 1 - 0.055 * rim
+          : 0.91 + 0.092 * p.ux - 0.038 * p.uz + (0.075 * v) / h - 0.035 * rim;
+      }
+      if (vol && p.horizontal && !b) {
+        const X = Math.round(((u + 0.5) / w) * (vol.w - 1)),
+          Z = Math.round(((v + 0.5) / h) * (vol.h - 1));
+        let occ = 0;
+        for (let j = -3; j <= 3; j++)
+          for (let k = -3; k <= 3; k++) {
+            if (X + k < 0 || Z + j < 0 || X + k >= vol.w || Z + j >= vol.h) continue;
+            const t = (Z + j) * vol.w + X + k;
+            if (vol.field[t + vol.w * vol.h] > 0.03 || vol.field[t + vol.w * vol.h * 3] > 0.03)
+              occ = Math.max(occ, 0.34 / (1 + 0.53 * (j * j + k * k)));
+          }
+        fade *= 1 - occ;
+      }
+      if (grid && p.horizontal) {
+        const s = (u + 0.5) / w,
+          t = (v + 0.5) / h;
+        const z = heightAt(s, t);
+        const a = heightAt(s - 0.095 / p.w, t),
+          b = heightAt(s + 0.095 / p.w, t),
+          c = heightAt(s, t - 0.095 / p.h),
+          d = heightAt(s, t + 0.095 / p.h);
+        const occlusion = Math.min(
+          0.28,
+          0.155 * (Math.max(0, a - z) + Math.max(0, b - z) + Math.max(0, c - z) + Math.max(0, d - z)),
+        );
+        fade *= 1 - occlusion - 0.125 * Math.min(1, Math.hypot(a - b, c - d) * 2);
+      }
+      if (detailed && !b && !p.horizontal) fade *= 1 - 0.125 * Math.exp((-v * 16) / h);
       let mix = b ? (!count || !rgb[j + 3] ? 0 : b[7] === 0 ? 1 : 0.92) : count ? 1 : 0;
       // A calibrated neutral colour is also a prior along partially hidden
       // edges. Reject large outliers due to small pose / silhouette errors.
@@ -302,11 +494,12 @@ function finishPatch(p: Patch) {
           Math.abs((colour & 255) - rgb[j + 2]),
         );
         mix *= Math.min(1, Math.max(0, (114 - err) / 55));
-        if (automatic && b[5] > 0) {
+        if ((automatic || detailed) && b[5] > 0) {
           // Suppress false side colours around occlusion boundaries.
           mix *= Math.min(1, Math.max(0, (82 - err) / 40));
         }
       }
+      if (detailed && b && b[7] && p.horizontal && b[5] > 0.25 && Math.min(p.w, p.h) > 0.42) mix *= 0.6;
       for (let k = 0; k < 3; k++) {
         const base = (colour >> ((2 - k) * 8)) & 255;
         rgba[i + k] = (base * (1 - mix) + rgb[j + k] * mix) * fade;
@@ -322,14 +515,38 @@ self.onmessage = (event: MessageEvent<Input>) => {
       automatic = data.automatic;
       blocks = data.blocks;
       room = data.room;
-      planes = chart(room, blocks, size);
+      vol = undefined;
+      skin = undefined;
+      encoded = undefined;
+      if (data.volume) {
+        const mesh = extract(data.volume);
+        if (mesh && mesh.faces.length <= 24500) {
+          try {
+            const packed = encode(mesh, data.volume);
+            const decoded = decode(room, packed);
+            decoded.normals = mesh.normals;
+            skin = unwrap(room, decoded, size);
+            vol = data.volume;
+            encoded = packed;
+          } catch {
+            skin = undefined;
+          }
+        }
+      }
+      grid = skin ? undefined : data.relief;
+      detailed = !!skin || !!grid || data.refineSurfaces === true;
+      elevation = grid ? atob(grid.data) : "";
+      planes = skin?.planes ?? chart(room, blocks, size);
       rgba = new Uint8ClampedArray(size * size * 4);
       score = new Float32Array(size * size);
       for (let i = 3; i < rgba.length; i += 4) rgba[i] = 255;
-    } else if (data.type === "photo") project(data.camera, data.width, data.pixels);
+    } else if (data.type === "photo") project(data.camera, data.width, data.pixels, data.range);
     else {
       for (const p of planes) finishPatch(p);
-      (self as unknown as Worker).postMessage({ pixels: rgba }, [rgba.buffer]);
+      if (skin) complete(skin, rgba, score, size);
+      (self as unknown as Worker).postMessage({ pixels: rgba, mesh: encoded }, [rgba.buffer]);
+      skin = undefined;
+      vol = undefined;
       return;
     }
     self.postMessage({ ok: true });

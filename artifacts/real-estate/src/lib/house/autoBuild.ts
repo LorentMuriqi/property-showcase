@@ -41,7 +41,14 @@ function uuid() {
 function detailCount(model: Model) {
   return model.levels.reduce(
     (total, l) =>
-      total + l.rooms.filter(r => model.detail[r.scene] || model.atlases?.[r.scene]?.blocks.length).length,
+      total +
+      l.rooms.filter(
+        r =>
+          model.detail[r.scene] ||
+          model.atlases?.[r.scene]?.blocks.length ||
+          model.atlases?.[r.scene]?.relief ||
+          model.atlases?.[r.scene]?.mesh,
+      ).length,
     0,
   );
 }
@@ -66,6 +73,11 @@ async function analyse(p: BuildParams, signal: AbortSignal, report: Report): Pro
     links: [],
   };
 
+  const countByFloor = new Map<string, number>();
+  for (const s of scenes) {
+    const floor = plan.pins[s.id]?.floor ?? cfg.floors[0];
+    countByFloor.set(floor, (countByFloor.get(floor) ?? 0) + 1);
+  }
   const byId = new Map(scenes.map(s => [s.id, s]));
   for (const scene of scenes)
     for (const l of scene.hotspots ?? []) {
@@ -145,6 +157,8 @@ async function analyse(p: BuildParams, signal: AbortSignal, report: Report): Pro
         }
         if (data.depthPart != null) {
           depthStep(data.depthPart);
+          if (data.depthPart === 0.06) report(current + " · Përputhja mes fotove");
+          if (data.depthPart === 0.8) report(current + " · Ndërtimi i vëllimit");
           return;
         }
         if (data.step != null) {
@@ -185,13 +199,16 @@ async function analyse(p: BuildParams, signal: AbortSignal, report: Report): Pro
       h2 = Math.imul(65599, h2) ^ pixels[i + 2];
     }
     const key = [h1, h2, engine.size].join("/");
+    const floor = plan.pins[scene.id]?.floor ?? cfg.floors[0];
+    const n = countByFloor.get(floor) ?? 0;
     const result = await request<{ accepted: boolean; prediction?: Patches }>(
       {
         type: refill ? "refill" : "scan",
         engine,
         prediction: p.force ? undefined : p.memo.get(key),
         flat: !p.enable,
-        frame: { id: scene.id, floor: plan.pins[scene.id]?.floor ?? cfg.floors[0], width, pixels },
+        survey: n >= 3 && n <= 24,
+        frame: { id: scene.id, floor, width, pixels },
       },
       [pixels.buffer],
     );
@@ -255,9 +272,17 @@ async function analyse(p: BuildParams, signal: AbortSignal, report: Report): Pro
         await bakeSurfaces(p, built, signal, report, false);
       } catch {
         check(signal);
+        if (Object.keys(built.relief ?? {}).length)
+          throw Error(
+            "Nuk u përfunduan teksturat e hapësirës. Provo përsëri pa e zëvendësuar modelin ekzistues.",
+          );
         report("U përdor modeli i thellësisë pa teksturat shtesë.");
       }
     }
+    if (
+      Object.keys(built.relief ?? {}).some(id => !model.atlases?.[id]?.relief && !model.atlases?.[id]?.mesh)
+    )
+      throw Error("Modeli 3D i tejkalon përmasat e lejuara për ruajtje.");
     for (const ids of p.roomSets) {
       if (ids.some(id => !model.pins[id]))
         throw Error("Nuk u vendosën të gjitha pikat e dhomës. Ruajtja u ndal.");

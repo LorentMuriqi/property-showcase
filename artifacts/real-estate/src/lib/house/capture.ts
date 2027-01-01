@@ -7,8 +7,16 @@ import { covers, finite, overlaps, validLevel, validPolygon, type Level, type XY
 import { asset, panorama, picture } from "./media";
 import type { MapScene } from "../auraPlan";
 
-export type Registration = { model: Model; objects: Record<string, Block[]> };
+export type Registration = {
+  refineSurfaces?: boolean;
+  relief?: Record<string, import("./atlas").Relief>;
+  volumes?: Record<string, import("./volume").Volume>;
+  ranges?: Record<string, Float32Array>;
+  model: Model;
+  objects: Record<string, Block[]>;
+};
 type Guide = {
+  refineSurfaces?: boolean;
   passages?: [string, string][];
   version: number;
   eye: number;
@@ -181,7 +189,7 @@ export async function registration(p: BuildParams, signal: AbortSignal): Promise
         );
       }),
     );
-  return { model, objects };
+  return { model, objects, refineSurfaces: a.refineSurfaces === true };
 }
 
 // Decode one panorama at a time. A partial tile mosaic must never overwrite

@@ -1,6 +1,9 @@
+import { integrate, type Volume } from "./volume";
+import { luminance, refineRanges, refineRoom } from "./sweep";
+import { floorPatch } from "./survey";
+import { lift, type Shot } from "./field";
 import { footprints } from "./footprints";
-import type { Block } from "./atlas";
-const objects: Record<string, Block[]> = {};
+import type { Block, Relief } from "./atlas";
 import { fuse, thumbnail, type Observation } from "./fusion";
 import { neural, predict, profile, type Patches, type Engine } from "./inference";
 import { scan, type Frame, type View } from "./vision";
@@ -12,7 +15,14 @@ import type { Plan, MapScene } from "../auraPlan";
 // A single worker per build. No browser globals, remote inference, keys or
 // scene URLs in this process. Transfer one resized panorama at a time.
 type Job =
-  | { type: "scan" | "refill"; frame: Frame; engine: Engine; prediction?: Patches; flat?: boolean }
+  | {
+      type: "scan" | "refill";
+      frame: Frame;
+      engine: Engine;
+      prediction?: Patches;
+      flat?: boolean;
+      survey?: boolean;
+    }
   | { type: "layout"; config: LayoutInput }
   | {
       type: "depth";
@@ -21,6 +31,13 @@ type Job =
       engine: Engine;
     }
   | { type: "done" };
+let surveys = new Map<number, Map<number, Shot>>();
+const volumes: Record<string, Volume> = {};
+const relief: Record<string, Relief> = {},
+  ranges: Record<string, Float32Array> = {};
+const objects: Record<string, Block[]> = {};
+const frames = new Map<number, Uint8Array>();
+const patches = new Map<number, Uint8Array>();
 const views: View[] = [],
   cache = new Map<number, Frame>();
 const fields = new Map<number, Patches>(),
@@ -188,6 +205,15 @@ async function work(job: Job) {
       const view = scan(job.frame, field ? profile(field) : undefined);
       if (!view) return { accepted: false };
       views.push(view);
+      if (field && job.survey) {
+        patches.set(view.id, floorPatch(job.frame));
+
+        if (patches.size > 72) patches.delete(patches.keys().next().value!);
+      }
+    }
+    if (!job.flat && field) {
+      frames.set(job.frame.id, luminance(job.frame));
+      if (frames.size > 72) frames.delete(frames.keys().next().value!);
     }
     if (job.flat) return { accepted: true, prediction: job.prediction ? undefined : field };
     colors.delete(job.frame.id);
@@ -197,7 +223,9 @@ async function work(job: Job) {
     return { accepted: true, prediction: job.prediction ? undefined : field };
   }
   if (job.type === "layout") {
-    const out = assemble(views, job.config, n => post({ step: n, total: views.length }));
+    const out = assemble(views, job.config, n => post({ step: n, total: views.length }), fields, patches);
+    patches.clear();
+    surveys = out.surveys;
     model = out.model;
     if (unavailable) model.unavailable = true;
     views.length = 0;
@@ -210,11 +238,11 @@ async function work(job: Job) {
   if (!model) throw Error("Mungon modeli.");
   if (job.type === "done") {
     if (unavailable) model.unavailable = true;
-    return { model, objects };
+    return { model, objects, relief, ranges, volumes };
   }
   if (job.type !== "depth") throw Error("Veprim i panjohur.");
   const { a, b } = job;
-  const missing = (b == null ? [a] : [a, b]).filter(id => !cache.has(id));
+  const missing = surveys.has(a) ? [] : (b == null ? [a] : [a, b]).filter(id => !cache.has(id));
   if (missing.length) return { missing };
   const level = model.levels.find(l => l.floor === model!.pins[a]?.floor);
   const room = level?.rooms.find(r => r.scene === a);
@@ -223,6 +251,50 @@ async function work(job: Job) {
   const shape = space(plan, level, room, scene(a)),
     next = b != null ? camera(plan, level, scene(b)) : null;
   if (!shape) return {};
+  const region = surveys.get(a);
+  if (region) {
+    for (const [id, t] of region) {
+      const c = camera(plan, level, scene(id));
+      if (!c) throw Error("Nuk u gjet pozicioni i një panorame.");
+      t.c = c;
+      ranges[id] = t.depth;
+    }
+    const group = [...region.values()],
+      ids = [...region.keys()];
+    post({ depthPart: 0.06 });
+    if (ids.every(i => frames.has(i))) {
+      const hits = refineRanges(
+        shape,
+        group,
+        ids.map(i => frames.get(i)!),
+        v => post({ depthPart: 0.06 + v * 0.56 }),
+      );
+      if (hits > 50 * group.length) model.stereo++;
+    }
+
+    relief[a] = lift(shape, group);
+    post({ depthPart: 0.8 });
+    if (Object.keys(volumes).length < (job.engine.size <= 196 ? 2 : 6)) {
+      const step = Math.max(
+        job.engine.size <= 196 ? 0.095 : 0.074,
+        (Math.max(relief[a].w, relief[a].h) * 0.039) / 205,
+      );
+      volumes[a] = integrate(
+        shape,
+        relief[a],
+        group,
+        step,
+        ids.map(i => frames.get(i)!),
+      );
+    }
+    for (const i of ids) frames.delete(i);
+    post({ depthPart: 0.94 });
+    objects[a] = [];
+    model.ai++;
+    surveys.delete(a);
+    return {};
+  }
+  const priorStereo = model.stereo;
   const frame = cache.get(a)!,
     ref = grey(frame);
   let depth: Depth | undefined;
@@ -264,10 +336,13 @@ async function work(job: Job) {
   if (depth) {
     post({ depthPart: 0.66 });
     const peers: Observation[] = [];
+    const peerIds = [a];
     const picture = colors.get(a);
     if (primary && picture) {
-      if (next && b != null && second && colors.has(b))
+      if (next && b != null && second && colors.has(b)) {
         peers.push({ camera: next, depth: second, rgb: colors.get(b)! });
+        peerIds.push(b);
+      }
       for (const [id, patch] of fields) {
         if (peers.length >= 5) break;
         if (id === a || id === b || model.approximate?.includes(id)) continue;
@@ -279,7 +354,19 @@ async function work(job: Job) {
         const distance = Math.hypot(shape.camera.x - view.x, shape.camera.z - view.z);
         if (distance < 0.25 || distance > 5.25) continue;
         const observation = neural(patch, { ...shape, camera: view, id });
-        if (observation.count) peers.push({ camera: view, rgb, depth: observation.depth });
+        if (observation.count) {
+          peers.push({ camera: view, rgb, depth: observation.depth });
+          peerIds.push(id);
+        }
+      }
+      if (peers.length >= 2 && peerIds.every(id => frames.has(id))) {
+        const changed = refineRoom(
+          shape,
+          [{ camera: shape.camera, depth, rgb: picture }, ...peers],
+          peerIds.map(id => frames.get(id)!),
+          v => post({ depthPart: 0.66 + 0.17 * v }),
+        );
+        if (changed && priorStereo === model.stereo) model.stereo++;
       }
       fuse(shape, depth, picture, peers);
       const solids = footprints(shape, [{ camera: shape.camera, depth, rgb: picture }, ...peers]);
@@ -321,7 +408,16 @@ async function work(job: Job) {
 }
 self.onmessage = (e: MessageEvent<Job>) => {
   void work(e.data).then(
-    value => post({ value }),
+    value => {
+      if (e.data.type === "done") {
+        // Depth evidence only travels between admin workers. It is never part
+        // of the persisted model or the public panorama.
+        (self as unknown as Worker).postMessage({ value }, [
+          ...Object.values(ranges).map(t => t.buffer),
+          ...Object.values(volumes).map(t => t.field.buffer),
+        ]);
+      } else post({ value });
+    },
     error => post({ error: error instanceof Error ? error.message : "Analiza dështoi." }),
   );
 };

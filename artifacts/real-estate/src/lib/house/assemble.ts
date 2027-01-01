@@ -1,3 +1,6 @@
+import { baseline, chain, type Baseline } from "./survey";
+import { eye, ceiling, shot, trace, type Shot } from "./field";
+import type { Patches } from "./inference";
 import { findPortal, consolidate, type Portal } from "./portals";
 import { type Plan, type Pin, wrap } from "../auraPlan";
 import { clamp, covers, overlaps as intersect, validPolygon, type Level, type XY } from "./geometry";
@@ -57,15 +60,17 @@ const overlaps = (a: Bounds, b: Bounds) =>
 const round = (x: number) => Math.round(x * 10000) / 10000;
 
 type MatchEdge = { a: View; b: View; dx: number; dz: number; yaw: number; weight: number };
-function group(views: View[], cfg: LayoutInput, tick: (i: number) => void) {
+function group(views: View[], cfg: LayoutInput, tick: (i: number) => void, ready: boolean) {
   // Connect overlapping sweeps even when two end cameras have almost
   // nothing directly in common. Match in both directions, reject a weak
   // agreement on only one feature cluster (e.g. two similar windows).
   const portals: Portal[] = [],
     connections: Link[] = [],
     edges: MatchEdge[] = [];
+  const baselines: Baseline[] = [];
   const rooms = new Map<number, number[]>();
   for (const ids of cfg.roomSets ?? []) for (const id of ids) rooms.set(id, ids);
+  const canSurvey = ready && views.length >= 3 && views.length <= 24 && !views.some(v => rooms.has(v.id));
   const linked = new Set(cfg.links.flatMap(l => [l.a + "/" + l.b, l.b + "/" + l.a]));
   const rank = new Map(views.map(v => [v, 0]));
   // Keep registration independent of the scene order chosen for the tour.
@@ -85,11 +90,17 @@ function group(views: View[], cfg: LayoutInput, tick: (i: number) => void) {
     for (const { t, linked: hotspot, error, gap } of pool
       .filter(entry => rooms.get(entry.t.id) === rooms.get(v.id))
       .slice(0, 7)) {
-      if (error > 39 && !hotspot && gap > 2) continue;
+      const skip = error > 39 && !hotspot && gap > 2;
+      if (skip && !canSurvey) continue;
       // A distinctive feature may have an ambiguous second-best neighbour
       // in just one panorama. Score both directions from one distance table.
       const reverse: ReturnType<typeof correspondences> = [];
       const matches = correspondences(t, v, reverse);
+      if (canSurvey) {
+        const result = baseline(t, v, matches, reverse);
+        if (result) baselines.push(result);
+      }
+      if (skip) continue;
       const solve = (a: View, b: View, hits: typeof matches) => {
         const direct = pair(a, b, hits);
         const m = direct ?? fitPair(a, b, hits, cfg.links);
@@ -225,7 +236,7 @@ function group(views: View[], cfg: LayoutInput, tick: (i: number) => void) {
           ),
       ),
   );
-  return { groups, connections, portals: unique.sort((a, b) => b.score - a.score) };
+  return { groups, connections, baselines, portals: unique.sort((a, b) => b.score - a.score) };
 }
 function connect(groups: Group[], cfg: LayoutInput, estimated: Link[], portals: Portal[]) {
   const table = new Map<number, { g: Group; c: Capture }>();
@@ -439,7 +450,57 @@ function arrange(groups: Group[], edges: Edge[], sections: Model["sections"]) {
   return islands.length - 1;
 }
 
-export function assemble(views: View[], cfg: LayoutInput, tick: (i: number) => void) {
+// Use one joint shell only when all cameras are registered to the
+// same open space. Keep the original room/portal pipeline for every
+// inconclusive floor, including explicit room groups and narrow doors.
+function openSpace(
+  here: View[],
+  baselines: Baseline[],
+  fields: Map<number, Patches>,
+  patches: Map<number, Uint8Array>,
+) {
+  if (here.length < 3 || baselines.length < here.length - 1) return;
+  const pos = chain(here, baselines, patches);
+  if (!pos) return;
+  const shots = new Map(pos.map(v => [v.id, shot(v, fields.get(v.id)!)]));
+  const outline = trace([...shots.values()]);
+  if (!outline) return;
+  const box = bounds(outline),
+    w = width(box) + 0.7,
+    h = height(box) + 0.7;
+  const map = ([x, z]: XY): XY => [
+    round(((x - box.left + 0.35) * 100) / w),
+    round(((z - box.top + 0.35) * 100) / h),
+  ];
+  const polygon = outline.map(map);
+  if (!validPolygon(polygon) || !pos.every(v => covers(polygon, ...map([v.x, v.z])))) return;
+  const mid = (v: (typeof pos)[number]) =>
+    Math.hypot(v.x - (box.left + box.right) / 2, v.z - (box.top + box.bottom) / 2);
+  const scene = pos.slice().sort((a, b) => mid(a) - mid(b))[0].id;
+  const pins: Plan["pins"] = {},
+    floor = here[0].floor;
+  for (const v of pos) {
+    const [x, y] = map([v.x, v.z]);
+    pins[v.id] = { x, y, floor, offset: round(wrap((v.offset * 180) / Math.PI)) };
+  }
+  const level: Level = {
+    floor,
+    width: round(w),
+    aspect: w / h,
+    eye,
+    height: ceiling,
+    rooms: [{ scene, polygon }],
+  };
+  return { level, pins, shots, scene };
+}
+export function assemble(
+  views: View[],
+  cfg: LayoutInput,
+  tick: (i: number) => void,
+  fields?: Map<number, Patches>,
+  patches?: Map<number, Uint8Array>,
+) {
+  const surveys = new Map<number, Map<number, Shot>>();
   const model: Model = {
     v: 1,
     pins: {},
@@ -457,8 +518,21 @@ export function assemble(views: View[], cfg: LayoutInput, tick: (i: number) => v
   for (const floor of cfg.floors) {
     const here = views.filter(v => v.floor === floor);
     if (!here.length) continue;
-    const { groups, connections, portals } = group(here, cfg, i => tick(done + i));
+    const ready = here.every(v => !!fields?.has(v.id) && !!patches?.has(v.id));
+    const { groups, connections, portals, baselines } = group(here, cfg, i => tick(done + i), ready);
     done += here.length;
+    const region =
+      ready && fields && patches && !portals.some(p => !p.open)
+        ? openSpace(here, baselines, fields, patches)
+        : undefined;
+    if (region) {
+      Object.assign(model.pins, region.pins);
+      model.levels.push(region.level);
+      model.used += here.length;
+      model.sections[region.scene] = 0;
+      surveys.set(region.scene, region.shots);
+      continue;
+    }
     model.separate += arrange(groups, connect(groups, cfg, connections, portals), model.sections);
     const box = bounds(groups.flatMap(walls));
     const w = width(box) + 0.7,
@@ -492,5 +566,5 @@ export function assemble(views: View[], cfg: LayoutInput, tick: (i: number) => v
     consolidate(level, model, portals, new Map(groups.map(g => [g.source.id, g.views.length])));
     if (level.rooms.length) model.levels.push(level);
   }
-  return { model, pairs: pairs.filter(([id]) => model.sections[id] !== undefined) };
+  return { model, surveys, pairs: pairs.filter(([id]) => model.sections[id] !== undefined) };
 }

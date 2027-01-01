@@ -1,3 +1,4 @@
+import { decode, layout } from "./net";
 import { interior } from "./interior";
 import * as T from "three";
 import { chart, surfacePoint, type Atlas, type Patch } from "./atlas";
@@ -413,8 +414,47 @@ async function readAtlas(asset: Atlas, budget: number) {
   ctx.drawImage(el, 0, 0, budget, budget);
   return reduced;
 }
+function decodeMesh(encoded: string, planes: Patch[], room: Space, size: number) {
+  const mesh = decode(room, encoded),
+    { tiles, patches, planes: shell } = layout(room, mesh, size);
+  for (const [i, p] of shell.entries()) planes[i] = p;
+  const positions: number[] = [],
+    uv: number[] = [],
+    indices: number[] = [];
+  const seen = new Uint32Array(mesh.xyz.length),
+    ids = new Uint32Array(mesh.xyz.length);
+  for (const [i, t] of tiles.entries()) {
+    const p = patches[i];
+    const vertex = (k: number) => {
+      if (seen[k] === i + 1) return ids[k];
+      seen[k] = i + 1;
+      ids[k] = positions.length / 3;
+      const pt = mesh.xyz[k];
+      positions.push(pt[0], pt[1], pt[2]);
+      uv.push((p.px + ((pt[t.u] - t.x) * p.sw) / t.w) / size, (p.py + ((pt[t.v] - t.y) * p.sh) / t.h) / size);
+      return ids[k];
+    };
+    for (const q of t.faces) {
+      const [a, b, c, d] = mesh.faces[q].idx;
+      const dist = (i: number, j: number) =>
+        mesh.xyz[i].reduce((s, x, l) => s + (x - mesh.xyz[j][l]) ** 2, 0);
+      const v0 = vertex(a),
+        v1 = vertex(b),
+        v2 = vertex(c),
+        v3 = vertex(d);
+      if (dist(a, c) <= dist(b, d)) indices.push(v0, v1, v2, v0, v2, v3);
+      else indices.push(v0, v1, v3, v1, v2, v3);
+    }
+  }
+  const g = new T.BufferGeometry();
+  g.setAttribute("position", new T.Float32BufferAttribute(positions, 3));
+  g.setAttribute("uv", new T.Float32BufferAttribute(uv, 2));
+  g.setIndex(indices);
+  return g;
+}
 function bindAtlas(job: Job, asset: Atlas) {
   const planes = chart(job.room, asset.blocks, asset.size);
+  const mesh = asset.mesh ? decodeMesh(asset.mesh, planes, job.room, asset.size) : undefined;
   const uv = (r: Patch, u: number, v: number) => [
     (r.px + r.sw * u) / asset.size,
     (r.py + r.sh * v) / asset.size,
@@ -435,6 +475,54 @@ function bindAtlas(job: Job, asset: Atlas) {
       );
     }
     geometry.setAttribute("uv", new T.Float32BufferAttribute(coords, 2));
+  }
+  if (mesh) return mesh;
+  if (asset.relief) {
+    const { w, h, data } = asset.relief,
+      raw = atob(data),
+      p = planes[0];
+    const positions: number[] = [],
+      tex: number[] = [],
+      indices: number[] = [];
+    const vertices = new Int32Array(w * h).fill(-1);
+    function vertex(i: number) {
+      if (vertices[i] >= 0) return vertices[i];
+      const u = (i % w) / (w - 1),
+        v = Math.floor(i / w) / (h - 1);
+      vertices[i] = positions.length / 3;
+      positions.push(
+        p.x + p.w * u,
+        Math.max(0.002, Math.min(job.room.height, raw.charCodeAt(i) * 0.01)),
+        p.z + p.h * v,
+      );
+      tex.push(...uv(p, u, v));
+      return vertices[i];
+    }
+    for (let j = 0; j < h - 1; j++)
+      for (let i = 0; i < w - 1; i++) {
+        const k = j * w + i;
+        if (!(
+          raw.charCodeAt(k) ||
+          raw.charCodeAt(k + 1) ||
+          raw.charCodeAt(k + w) ||
+          raw.charCodeAt(k + w + 1)
+        ))
+          continue;
+        const a = vertex(k),
+          b = vertex(k + 1),
+          c = vertex(k + w),
+          d = vertex(k + w + 1);
+        if (
+          Math.abs(raw.charCodeAt(k) - raw.charCodeAt(k + w + 1)) <=
+          Math.abs(raw.charCodeAt(k + 1) - raw.charCodeAt(k + w))
+        )
+          indices.push(a, d, b, a, c, d);
+        else indices.push(a, c, b, b, c, d);
+      }
+    if (!indices.length) return;
+    const buffer = triangles(positions, indices);
+    buffer.setAttribute("uv", new T.Float32BufferAttribute(tex, 2));
+    return buffer;
   }
   if (!asset.blocks.length) return;
   const pos: number[] = [],
@@ -604,9 +692,19 @@ export function renderHouse(input: Input) {
       size = box.getSize(new T.Vector3());
     const radius = Math.max(1, size.length() / 2);
     const target = center.clone();
-    const initialAngle = levels.some(l => l.rooms.some(r => input.atlases?.[r.scene]?.v === 2))
-      ? -2.12
-      : -0.56;
+    const wide = levels.some(l =>
+      l.rooms.some(
+        r =>
+          input.atlases?.[r.scene]?.mesh ||
+          input.atlases?.[r.scene]?.relief ||
+          input.atlases?.[r.scene]?.refineSurfaces === true,
+      ),
+    );
+    const initialAngle = wide
+      ? -0.4
+      : levels.some(l => l.rooms.some(r => input.atlases?.[r.scene]?.v === 2))
+        ? -2.12
+        : -0.56;
     let angle = initialAngle,
       elev = 0.82,
       zoom = 1,
