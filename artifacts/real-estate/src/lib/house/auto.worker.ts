@@ -1,3 +1,4 @@
+import { releaseStereo, type StereoBackend } from "./localStereo";
 import { integrate, type Volume } from "./volume";
 import { luminance, refineRanges, refineRoom } from "./sweep";
 import { floorPatch } from "./survey";
@@ -45,6 +46,11 @@ const fields = new Map<number, Patches>(),
 let unavailable = false;
 let model: Model | undefined;
 const post = (payload: unknown) => self.postMessage(payload);
+let last: StereoBackend | undefined;
+function backend(mode: StereoBackend) {
+  if (mode !== last) post({ stereoDevice: mode });
+  last = mode;
+}
 function grey({ width, pixels }: Frame) {
   const values = new Float32Array((width * width) / 2);
   for (let i = 0; i < values.length; i++)
@@ -237,6 +243,7 @@ async function work(job: Job) {
   }
   if (!model) throw Error("Mungon modeli.");
   if (job.type === "done") {
+    releaseStereo();
     if (unavailable) model.unavailable = true;
     return { model, objects, relief, ranges, volumes };
   }
@@ -268,6 +275,7 @@ async function work(job: Job) {
         group,
         ids.map(i => frames.get(i)!),
         v => post({ depthPart: 0.06 + v * 0.56 }),
+        backend,
       );
       if (hits > 50 * group.length) model.stereo++;
     }
@@ -365,6 +373,7 @@ async function work(job: Job) {
           [{ camera: shape.camera, depth, rgb: picture }, ...peers],
           peerIds.map(id => frames.get(id)!),
           v => post({ depthPart: 0.66 + 0.17 * v }),
+          backend,
         );
         if (changed && priorStereo === model.stereo) model.stereo++;
       }

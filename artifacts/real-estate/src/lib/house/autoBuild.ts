@@ -120,6 +120,8 @@ async function analyse(p: BuildParams, signal: AbortSignal, report: Report): Pro
     if (scanning) update((82 * (scanIndex + part)) / count, (63 * (scanIndex + part)) / count);
   };
   const depthStep = (part: number) => update(97, 74 + (5 * (jobIndex + part)) / jobsTotal);
+  let device = "";
+  const status = (message: string) => report(message + device);
   const worker = new Worker(new URL("./auto.worker.ts", import.meta.url), { type: "module" });
   function request<T>(body: unknown, transfer: Transferable[] = []): Promise<T> {
     check(signal);
@@ -150,6 +152,11 @@ async function analyse(p: BuildParams, signal: AbortSignal, report: Report): Pro
       signal.addEventListener("abort", cancel, { once: true });
       worker.onmessage = ({ data }) => {
         arm();
+        if (data.stereoDevice === "gpu" || data.stereoDevice === "cpu") {
+          device = data.stereoDevice === "gpu" ? " · Krahasimi 3D me GPU lokale" : " · Krahasimi 3D me CPU";
+          status(current);
+          return;
+        }
         if (data.face) {
           photo(0.1 + 0.2 * data.face);
           report(current + " · Pamja " + data.face + "/4");
@@ -157,8 +164,8 @@ async function analyse(p: BuildParams, signal: AbortSignal, report: Report): Pro
         }
         if (data.depthPart != null) {
           depthStep(data.depthPart);
-          if (data.depthPart === 0.06) report(current + " · Përputhja mes fotove");
-          if (data.depthPart === 0.8) report(current + " · Ndërtimi i vëllimit");
+          if (data.depthPart === 0.06) status(current + " · Përputhja mes fotove");
+          if (data.depthPart === 0.8) status(current + " · Ndërtimi i vëllimit");
           return;
         }
         if (data.step != null) {
@@ -269,7 +276,7 @@ async function analyse(p: BuildParams, signal: AbortSignal, report: Report): Pro
     const { model } = built;
     if (p.enable && Object.keys(built.objects).length) {
       try {
-        await bakeSurfaces(p, built, signal, report, false);
+        await bakeSurfaces(p, built, signal, status, false);
       } catch {
         check(signal);
         if (Object.keys(built.relief ?? {}).length)

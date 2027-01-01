@@ -1,3 +1,4 @@
+import { tryLocalStereo, type StereoBackend, type StereoView as Image } from "./localStereo";
 import { W, H, type Shot } from "./field";
 import { TAU, clamp, wallDistance, type Space } from "./geometry";
 import type { Frame } from "./vision";
@@ -79,11 +80,10 @@ function zncc(
   return (dot - (base * a) / 9) / Math.sqrt(v * variance) - Math.min(0.5, Math.abs(a - base) / 900);
 }
 
-type Image = Shot & { luma: Uint8Array; pick: Float32Array; support: Float32Array };
-function search(room: Space, t: Image, peers: Image[]) {
+function search(room: Space, t: Image, peers: Image[], stride = 1) {
   const best = new Float32Array(21),
     patch = new Float32Array(9);
-  for (let i = 0; i < W; i++) {
+  for (let i = 0; i < W; i += stride) {
     const a = (i + 0.5 - W / 2) / rad + t.c.offset,
       s = Math.sin(a),
       c = Math.cos(a);
@@ -169,6 +169,30 @@ function search(room: Space, t: Image, peers: Image[]) {
     }
   }
 }
+// Compare a dispersed sample of each result with the double-precision
+// CPU implementation. A failed check discards the whole reference view.
+function agrees(room: Space, view: Image, neighbours: Image[]) {
+  const stride = 23;
+  const ref = { ...view, pick: new Float32Array(W * H), support: new Float32Array(W * H) };
+  search(room, ref, neighbours, stride);
+  let hits = 0,
+    errors = 0;
+  for (let x = 0; x < W; x += stride)
+    for (let p = x; p < W * H; p += W) {
+      const d = ref.pick[p],
+        g = view.pick[p];
+      if (!d && !g) continue;
+      hits++;
+      if (
+        !g ||
+        !d ||
+        Math.abs(d - g) > 0.012 + 0.003 * d ||
+        Math.abs(view.support[p] - ref.support[p]) > 0.18
+      )
+        errors++;
+    }
+  return errors <= Math.max(2, Math.floor(0.09 * hits));
+}
 // Forward / reverse validation uses independent, immutable depth estimates.
 // Do not let a correction in an earlier panorama bias the next comparison.
 export function refineRanges(
@@ -176,6 +200,7 @@ export function refineRanges(
   shots: Shot[],
   images: Uint8Array[],
   progress: (v: number) => void,
+  backend?: (mode: StereoBackend) => void,
 ) {
   const views: Image[] = shots.map((t, i) => ({
     ...t,
@@ -189,8 +214,27 @@ export function refineRanges(
       .sort((a, b) => Math.hypot(a.c.x - t.c.x, a.c.z - t.c.z) - Math.hypot(b.c.x - t.c.x, b.c.z - t.c.z))
       .slice(0, 3),
   );
+  let usedGpu = false;
   for (const [n, t] of views.entries()) {
-    if (neighbours[n].length) search(room, t, neighbours[n]);
+    if (neighbours[n].length) {
+      const local = tryLocalStereo(room, t, neighbours[n], () => agrees(room, t, neighbours[n]));
+      backend?.(local ? "gpu" : "cpu");
+      if (local) usedGpu = true;
+      else {
+        // A failed driver check invalidates earlier passes in the same room.
+        // Recompute them before forward / reverse consistency checks.
+        if (usedGpu) {
+          for (let b = 0; b < n; b++) {
+            if (!neighbours[b].length) continue;
+            views[b].pick.fill(0);
+            views[b].support.fill(0);
+            search(room, views[b], neighbours[b]);
+          }
+          usedGpu = false;
+        }
+        search(room, t, neighbours[n]);
+      }
+    }
     progress(((n + 1) / views.length) * 0.82);
   }
   const refined = views.map(t => t.depth.slice());
@@ -256,6 +300,7 @@ export function refineRoom(
   views: import("./fusion").Observation[],
   images: Uint8Array[],
   progress: (v: number) => void,
+  backend?: (mode: StereoBackend) => void,
 ) {
   if (views.length < 3 || images.length !== views.length || images.some(x => !x || x.length !== W * H))
     return false;
@@ -270,7 +315,7 @@ export function refineRoom(
       }
     return { c: t.camera, depth };
   });
-  const hits = refineRanges(room, rays, images, progress);
+  const hits = refineRanges(room, rays, images, progress, backend);
   if (hits < 110 * views.length) return false;
   let count = 0;
   for (const [i, view] of views.entries()) {
