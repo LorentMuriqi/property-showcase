@@ -2928,6 +2928,72 @@ const createAdminEditorRuntime = (
   };
 };
 
+// The admin lists use separate CT/PR references. Load only the current
+// reference, independently of the scene loader and its refreshes.
+function TourEditorHeading({
+  client,
+  recordId,
+  title,
+}: {
+  client: boolean;
+  recordId: string;
+  title: string;
+}) {
+  const [reference, setReference] = useState<string | null>(null);
+
+  useEffect(() => {
+    if (!recordId) return;
+    const controller = new AbortController();
+    const { signal } = controller;
+
+    async function loadReference() {
+      try {
+        const { data } = await supabase
+          .from(client ? "admin_client_tour_references" : "admin_property_references")
+          .select("reference_code")
+          .eq(client ? "virtual_tour_id" : "property_id", recordId)
+          .abortSignal(signal)
+          .maybeSingle();
+
+        if (!signal.aborted) setReference(data?.reference_code?.trim() || "");
+      } catch {
+        if (!signal.aborted) setReference("");
+      }
+    }
+
+    void loadReference();
+    return () => controller.abort();
+  }, [client, recordId]);
+
+  return (
+    <div className="min-w-0 flex-1">
+      <h1
+        className="font-display text-xl font-bold leading-tight tracking-tight text-foreground [overflow-wrap:anywhere] sm:text-2xl"
+        dir="auto"
+      >
+        {title}
+      </h1>
+      <div className="mt-1.5 flex flex-wrap items-center gap-x-2.5 gap-y-1">
+        <span className="text-[10px] font-semibold uppercase tracking-[0.12em] text-muted-foreground sm:text-[11px]">
+          {client ? "Tur i klientit" : "Tur i pronës"}
+        </span>
+        {recordId && (
+          <span
+            className="inline-flex max-w-full items-center gap-1.5 rounded-md border border-primary/30 bg-primary/10 px-2 py-0.5 text-xs leading-4 text-foreground"
+            aria-busy={reference === null}
+            title={reference === "" ? "ID e brendshme" : client ? "ID e turit" : "ID e projektit"}
+          >
+            <span className="text-[10px] font-semibold tracking-wide text-muted-foreground">ID</span>
+            <span className="min-w-0 select-all font-mono font-semibold tracking-wide [overflow-wrap:anywhere]">
+              {reference === null ? "…" : reference || recordId}
+            </span>
+          </span>
+        )}
+      </div>
+    </div>
+  );
+}
+
 export default function AdminVirtualTour() {
   const { isAdmin, permissions, isLoading: authLoading } = useAuth();
   const [location, setLocation] = useLocation();
@@ -5184,22 +5250,26 @@ if (!confirmed) return;
       <style>{AURA360_HOTSPOT_STYLES}</style>
       <div className="sticky top-0 z-40 bg-background/80 backdrop-blur-xl border-b border-border p-4 md:p-6 flex items-center justify-between">
         <div className="flex items-center gap-4 flex-wrap w-full">
-          <button
-            onClick={() =>
-              setLocation(isClientTourEditor ? "/admin/client-tours" : "/admin")
-            }
-            className="w-10 h-10 rounded-full bg-muted hover:bg-muted/80 flex items-center justify-center text-foreground transition-colors"
-          >
-            <ArrowLeft size={20} />
-          </button>
-
-          <div className="min-w-0">
-            <h1 className="font-display text-2xl font-bold text-foreground leading-none">
-              Menaxho Turin Virtual
-            </h1>
-            <p className="text-muted-foreground text-xs uppercase tracking-widest mt-1 truncate">
-              {project?.title || "Duke ngarkuar..."}
-            </p>
+          <div className="flex min-w-0 flex-[1_1_20rem] items-center gap-3 sm:gap-4">
+            <button
+              onClick={() =>
+                setLocation(isClientTourEditor ? "/admin/client-tours" : "/admin")
+              }
+              aria-label={isClientTourEditor ? "Kthehu te turet e klientëve" : "Kthehu te pronat"}
+              className="w-10 h-10 shrink-0 rounded-full bg-muted hover:bg-muted/80 flex items-center justify-center text-foreground transition-colors"
+            >
+              <ArrowLeft size={20} />
+            </button>
+            <TourEditorHeading
+              key={`${ownerColumn}:${recordId}`}
+              client={isClientTourEditor}
+              recordId={recordId}
+              title={
+                project && String(project.id) === recordId && ("client_token" in project) === isClientTourEditor
+                  ? project.title.trim() || (isClientTourEditor ? "Tur virtual" : "Pronë")
+                  : isLoading ? "Duke ngarkuar…" : "Menaxho Turin Virtual"
+              }
+            />
           </div>
 
           <div className="ml-auto flex items-center gap-2 flex-wrap">
